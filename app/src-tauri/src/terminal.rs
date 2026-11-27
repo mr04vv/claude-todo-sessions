@@ -63,6 +63,10 @@ pub fn term_open(app: AppHandle, terms: State<'_, Terminals>, id: String, comman
             cmd.env_remove(key);
         }
     }
+    // An app opened from the Dock has no LANG, and pbcopy without one drops Japanese (herdr copies with it).
+    if std::env::var_os("LANG").is_none() {
+        cmd.env("LANG", crate::UTF8_LOCALE);
+    }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     let child = pair.slave.spawn_command(cmd).map_err(err)?;
