@@ -117,7 +117,9 @@ const REFRESH_MS = 3000;
 const USAGE_REFRESH_MS = 5 * 60_000;
 /// Until the first numbers arrive, asked again this soon.
 const USAGE_RETRY_MS = 60_000;
-const PR_REFRESH_MS = 5 * 60_000;
+/// The PR lists feed あなた待ち (review asks), so they go stale quickly; the
+/// todos' own PR/CI state syncs on the same minute (ISSUE_SYNC_INTERVAL).
+const PR_REFRESH_MS = 60_000;
 /// How long the focus events are let settle before marking the typing's side.
 const FOCUS_SETTLE_MS = 120;
 /// The shown tab's address is checked this often, for pages that move
@@ -7873,7 +7875,7 @@ export default function App() {
 
   // Coming back to the window is when fresh GitHub and cloud state matters.
   useEffect(() => {
-    const onFocus = () => api.syncNow().catch(() => {});
+    const onFocus = () => (api.syncNow().catch(() => {}), loadPrsIfStale());
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   }, []);
