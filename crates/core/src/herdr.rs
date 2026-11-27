@@ -40,6 +40,8 @@ const SUBTASKS_SUFFIX: &str = "-sub";
 /// How long a herdr session started here may take to answer, and how often it is asked.
 const SESSION_START_WAIT: Duration = Duration::from_secs(10);
 const SESSION_START_POLL: Duration = Duration::from_millis(200);
+/// What `herdr pane run` says while the pane's shell has not shown its prompt.
+const SHELL_NOT_READY: &str = "wait for the shell prompt";
 
 /// The herdr session a parent's subtasks run in, beside the parent's own
 /// `session` (`<session>-sub`): the app attaches each herdr session once, so
@@ -85,7 +87,15 @@ pub fn start_workspace(run: impl Fn(&[&str]) -> Result<String, String>, session:
     let v: Value = serde_json::from_str(&created).map_err(|e| format!("herdr output: {e}"))?;
     let pane = crate::launch::herdr_pane_id(&v).ok_or("herdr output has no pane id")?;
     let run_args = with_session(&["pane", "run", &pane, command]);
-    run(&run_args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    let run_args: Vec<&str> = run_args.iter().map(String::as_str).collect();
+    // A long command sent before the shell shows its prompt is refused (the terminal is still in canonical mode).
+    let deadline = Instant::now() + SESSION_START_WAIT;
+    while let Err(e) = run(&run_args) {
+        if !e.contains(SHELL_NOT_READY) || Instant::now() >= deadline {
+            return Err(e);
+        }
+        std::thread::sleep(SESSION_START_POLL);
+    }
     Ok(workspace_of_pane(&pane).to_string())
 }
 
@@ -130,6 +140,21 @@ pub fn find_pane(agents: &Value, session_id: &str) -> Option<String> {
         .map(Into::into)
 }
 
+/// The one pane running `agent` at `cwd` whose native session id Herdr does
+/// not know. None when there is no match or several (which must not be
+/// guessed between).
+pub fn find_unidentified_pane(agents: &Value, agent: crate::Agent, cwd: &str) -> Option<String> {
+    let label = if agent == crate::Agent::Codex { "codex" } else { "claude" };
+    let panes: Vec<&str> = agents["result"]["agents"]
+        .as_array()?
+        .iter()
+        .filter(|a| a["agent"] == label && a["agent_session"]["value"].as_str().is_none())
+        .filter(|a| a["foreground_cwd"] == cwd || a["cwd"] == cwd)
+        .filter_map(|a| a["pane_id"].as_str())
+        .collect();
+    (panes.len() == 1).then(|| panes[0].to_string())
+}
+
 /// The pane layout of the tab herdr shows, from `herdr api snapshot` JSON:
 /// `{area, panes: [{pane_id, rect}], ...}`.
 pub fn focused_layout(snapshot: &Value) -> Option<Value> {
@@ -162,6 +187,51 @@ pub struct AgentState {
     pub unseen: bool,
     /// The pane its herdr session shows.
     pub focused: bool,
+}
+
+#[derive(Clone)]
+pub struct UnidentifiedAgentState {
+    pub agent: crate::Agent,
+    pub cwd: String,
+    pub state: crate::SessionState,
+}
+
+/// Agents Herdr recognizes but cannot attach a native session id to.
+pub fn unidentified_agent_states(agents: &Value) -> Vec<UnidentifiedAgentState> {
+    use crate::SessionState::*;
+    agents["result"]["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["agent_session"]["value"].as_str().is_none())
+        .filter_map(|a| {
+            let agent = match a["agent"].as_str()? {
+                "claude" => crate::Agent::Claude,
+                "codex" => crate::Agent::Codex,
+                _ => return None,
+            };
+            let state = match a["agent_status"].as_str()? {
+                "working" => Running,
+                "idle" | "done" => Idle,
+                "blocked" | "waiting" => NeedsInput,
+                _ => return None,
+            };
+            Some(UnidentifiedAgentState { agent, cwd: a["cwd"].as_str().unwrap_or_default().to_string(), state })
+        })
+        .collect()
+}
+
+/// One-to-one matches between unidentified Herdr agents and DB sessions by
+/// agent kind and cwd. Ambiguous pairs are deliberately left unmatched.
+pub fn match_unidentified_sessions(agents: &[UnidentifiedAgentState], sessions: &[crate::Session]) -> Vec<(String, crate::SessionState)> {
+    agents
+        .iter()
+        .filter_map(|agent| {
+            let same_agents = agents.iter().filter(|a| a.agent == agent.agent && a.cwd == agent.cwd).count();
+            let matches: Vec<&crate::Session> = sessions.iter().filter(|s| s.agent == agent.agent && s.cwd == agent.cwd).collect();
+            (same_agents == 1 && matches.len() == 1).then(|| (matches[0].session_id.clone(), agent.state))
+        })
+        .collect()
 }
 
 pub fn agent_states(agents: &Value) -> Vec<AgentState> {
@@ -294,6 +364,53 @@ mod tests {
         assert_eq!(find_workspace(&agents, "bbb"), None, "no workspace said");
         assert_eq!(find_workspace(&agents, "zzz"), None);
     }
+
+    #[test]
+    fn finds_one_unidentified_codex_pane_by_cwd() {
+        let agents = json!({"result": {"agents": [
+            {"agent": "codex", "cwd": "/other", "pane_id": "w1:p1"},
+            {"agent": "codex", "cwd": "/repo", "pane_id": "w2:p1"},
+            {"agent": "claude", "cwd": "/repo", "pane_id": "w3:p1"},
+            {"agent": "codex", "cwd": "/repo", "pane_id": "w4:p1", "agent_session": {"value": "known"}}
+        ]}});
+
+        assert_eq!(find_unidentified_pane(&agents, crate::Agent::Codex, "/repo").as_deref(), Some("w2:p1"));
+    }
+
+    #[test]
+    fn does_not_guess_between_unidentified_panes_in_the_same_cwd() {
+        let agents = json!({"result": {"agents": [
+            {"agent": "codex", "cwd": "/repo", "pane_id": "w1:p1"},
+            {"agent": "codex", "foreground_cwd": "/repo", "cwd": "/elsewhere", "pane_id": "w2:p1"}
+        ]}});
+
+        assert_eq!(find_unidentified_pane(&agents, crate::Agent::Codex, "/repo"), None);
+    }
+
+    #[test]
+    fn matches_one_unidentified_agent_to_one_live_session() {
+        let agents = json!({"result": {"agents": [
+            {"agent": "codex", "agent_status": "working", "cwd": "/repo", "pane_id": "w1:p1"}
+        ]}});
+        let unknown = unidentified_agent_states(&agents);
+        let session = crate::Session {
+            session_id: "s1".into(), title: None, todo_id: None, cwd: "/repo".into(), state: crate::SessionState::Idle,
+            state_at: 0, repos: vec![], branch: None, started_at: 0, unread: false, agent: crate::Agent::Codex,
+            review_url: None, hidden: false, question: None, review_auto: false, desktop: false, routine: false,
+        };
+
+        assert_eq!(match_unidentified_sessions(&unknown, &[session]), [("s1".into(), crate::SessionState::Running)]);
+    }
+
+    #[test]
+    fn does_not_match_ambiguous_unidentified_sessions() {
+        let agents = json!({"result": {"agents": [
+            {"agent": "codex", "agent_status": "idle", "cwd": "/repo", "pane_id": "w1:p1"},
+            {"agent": "codex", "agent_status": "idle", "cwd": "/repo", "pane_id": "w2:p1"}
+        ]}});
+        let unknown = unidentified_agent_states(&agents);
+        assert!(match_unidentified_sessions(&unknown, &[]).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -335,6 +452,34 @@ mod start_tests {
         assert_eq!(watched, Watched::from([("w1".into(), true), ("w2".into(), false)]));
         assert_eq!(finished_workspaces(&mut watched, &without), ["w1"]);
         assert_eq!(watched, Watched::from([("w2".into(), false)]));
+    }
+
+    #[test]
+    fn a_command_sent_before_the_shell_prompt_is_sent_again() {
+        let sends = RefCell::new(0);
+        let run = |args: &[&str]| {
+            if args.contains(&"create") {
+                return Ok(r#"{"result": {"root_pane": {"pane_id": "w9:p1"}}}"#.to_string());
+            }
+            *sends.borrow_mut() += 1;
+            if *sends.borrow() < 3 { Err("herdr: pane_send_failed: wait for the shell prompt and retry".into()) } else { Ok(String::new()) }
+        };
+        assert_eq!(start_workspace(run, None, "/w", "l", "c", false).unwrap(), "w9");
+        assert_eq!(sends.into_inner(), 3);
+    }
+
+    #[test]
+    fn another_send_error_is_not_retried() {
+        let sends = RefCell::new(0);
+        let run = |args: &[&str]| {
+            if args.contains(&"create") {
+                return Ok(r#"{"result": {"root_pane": {"pane_id": "w9:p1"}}}"#.to_string());
+            }
+            *sends.borrow_mut() += 1;
+            Err("herdr: pane_not_found".into())
+        };
+        assert!(start_workspace(run, None, "/w", "l", "c", false).is_err());
+        assert_eq!(sends.into_inner(), 1);
     }
 
     #[test]

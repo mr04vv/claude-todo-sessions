@@ -51,14 +51,18 @@ fn report_codex_session_to_herdr(session_id: &str) {
     let Some(report) = herdr_session_report(session_id, |key| std::env::var(key).ok()) else {
         return;
     };
-    if let Err(e) = Command::new(&report.program)
+    let result = Command::new(&report.program)
         .args(&report.args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        crate::report_error(&format!("herdr session report: {e}"));
+        .output();
+    match result {
+        Err(e) => crate::report_error(&format!("herdr session report: {e}")),
+        Ok(out) if !out.status.success() => crate::report_error(&format!(
+            "herdr session report ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Ok(_) => {}
     }
 }
 
@@ -68,11 +72,38 @@ pub fn run(event: &str, agent: cts_core::Agent) -> Result<(), String> {
         .read_to_string(&mut raw)
         .map_err(|e| e.to_string())?;
     let input: Input = serde_json::from_str(&raw).map_err(|e| format!("hook input: {e}"))?;
+    let in_herdr = std::env::var("HERDR_ENV").as_deref() == Ok("1");
+    if agent == cts_core::Agent::Codex && in_herdr && input.agent_id.is_none() {
+        report_codex_session_to_herdr(&input.session_id);
+    }
     let db = crate::open_db()?;
-    if let Some(context) = handle(&db, event, agent, &input)? {
+    if let Some(context) = handle_scoped(&db, event, agent, &input, in_herdr)? {
         print!("{context}");
     }
     Ok(())
+}
+
+/// Codex is part of this app only when it runs in Herdr. Hooks installed in
+/// the ChatGPT app must neither create sessions nor keep old accidental rows
+/// on the lists.
+fn handle_scoped(
+    db: &Db,
+    event: &str,
+    agent: cts_core::Agent,
+    i: &Input,
+    in_herdr: bool,
+) -> Result<Option<String>, String> {
+    if agent == cts_core::Agent::Codex && !in_herdr {
+        if db
+            .get_session(&i.session_id)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            db.hide_session(&i.session_id).map_err(|e| e.to_string())?;
+        }
+        return Ok(None);
+    }
+    handle(db, event, agent, i)
 }
 
 /// Returns text to add to the session context (SessionStart only).
@@ -106,7 +137,6 @@ fn handle(
     if event == "session-start" && agent != cts_core::Agent::Claude {
         db.set_session_agent(&i.session_id, agent)
             .map_err(|e| e.to_string())?;
-        report_codex_session_to_herdr(&i.session_id);
     }
     Ok((event == "session-start").then(|| {
         format!(
@@ -183,6 +213,42 @@ mod tests {
             db.get_session("s1").unwrap().unwrap().agent,
             cts_core::Agent::Codex
         );
+    }
+
+    #[test]
+    fn a_codex_session_outside_herdr_is_hidden_and_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("db.sqlite")).unwrap();
+        assert_eq!(
+            handle_scoped(
+                &db,
+                "session-start",
+                cts_core::Agent::Codex,
+                &input(None),
+                false
+            )
+            .unwrap(),
+            None
+        );
+        assert!(db.get_session("s1").unwrap().is_none());
+
+        // An entry made by an older plugin is taken off the lists on its next hook.
+        handle(&db, "session-start", cts_core::Agent::Codex, &input(None)).unwrap();
+
+        assert_eq!(
+            handle_scoped(
+                &db,
+                "post-tool-use",
+                cts_core::Agent::Codex,
+                &input(None),
+                false
+            )
+            .unwrap(),
+            None
+        );
+        let session = db.get_session("s1").unwrap().unwrap();
+        assert!(session.hidden);
+        assert_eq!(session.state, SessionState::Idle);
     }
 
     #[test]

@@ -57,6 +57,14 @@ pub fn rollout_path(sessions: &Path, id: &str) -> Option<PathBuf> {
     None
 }
 
+/// The folder Codex was started in (its rollout's first entry). Hooks later
+/// report the folder of the turn, which moves when Codex changes directory,
+/// while the herdr pane keeps the folder it started in.
+pub fn start_cwd(rollout: &str) -> Option<String> {
+    let meta: Value = serde_json::from_str(rollout.lines().next()?).ok()?;
+    meta["payload"]["cwd"].as_str().filter(|c| !c.is_empty()).map(Into::into)
+}
+
 /// The first thing the user typed: a user message that is not the context
 /// Codex adds itself (AGENTS.md, `<environment_context>`, …).
 pub fn first_prompt(rollout: &str) -> Option<String> {
@@ -84,6 +92,13 @@ mod tests {
         ];
         assert_eq!(first_prompt(&lines.join("\n")).as_deref(), Some("[todo:7] 直して"));
         assert_eq!(first_prompt(lines[0]), None);
+    }
+
+    #[test]
+    fn the_start_cwd_is_the_session_metas_not_a_later_one() {
+        let rollout = [r##"{"type":"session_meta","payload":{"id":"abc","cwd":"/src"}}"##, r##"{"type":"turn_context","payload":{"cwd":"/src/repo"}}"##].join("\n");
+        assert_eq!(start_cwd(&rollout).as_deref(), Some("/src"));
+        assert_eq!(start_cwd(r##"{"type":"session_meta","payload":{"id":"abc"}}"##), None);
     }
 
     #[test]

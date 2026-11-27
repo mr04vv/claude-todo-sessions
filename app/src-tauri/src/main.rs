@@ -42,6 +42,9 @@ const AGENTS_EVERY_TICKS: u32 = 10;
 /// A local session missing from `claude agents` is ended only after this long
 /// without a state change, so one just started by a hook is not cut off.
 const DISCOVER_GRACE_SECS: i64 = 60;
+/// Codex's herdr pane can go unseen for a while (an id-less pane), so a missing
+/// one is ended only after this long; a closed pane would otherwise wait forever.
+const CODEX_MISSING_GRACE_SECS: i64 = 30 * 60;
 /// Where the CLIs live when the app is launched from Finder with a bare PATH.
 const EXTRA_PATH: &[&str] = &[".local/bin", ".cargo/bin"];
 const SYSTEM_PATHS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/run/current-system/sw/bin"];
@@ -438,6 +441,42 @@ fn herdr_pane(session_id: &str) -> Option<(String, String)> {
     cts_core::herdr::find_pane(&agents, session_id).map(|pane| (name, pane))
 }
 
+/// A Codex pane whose session id Herdr has not learned, matched only when
+/// its agent kind and cwd identify one pane across every running session.
+fn unidentified_herdr_pane(agent: cts_core::Agent, cwd: &str) -> Option<(String, String)> {
+    let table = cli("herdr").args(["session", "list"]).output().ok()?;
+    let mut found = None;
+    for name in cts_core::herdr::running_sessions(&String::from_utf8_lossy(&table.stdout)) {
+        let out = cli("herdr").args(["--session", &name, "agent", "list"]).output().ok()?;
+        let agents = serde_json::from_slice::<serde_json::Value>(&out.stdout).ok()?;
+        let Some(pane) = cts_core::herdr::find_unidentified_pane(&agents, agent, cwd) else { continue };
+        if found.is_some() {
+            return None;
+        }
+        found = Some((name, pane));
+    }
+    found
+}
+
+/// The folder the session's herdr pane is in: a Codex session's recorded cwd
+/// follows its turns into other folders, the pane stays where it started.
+fn pane_cwd(session: &Session) -> String {
+    if session.agent != cts_core::Agent::Codex {
+        return session.cwd.clone();
+    }
+    cts_core::codex::rollout_path(&home().join(cts_core::codex::SESSIONS_DIR), &session.session_id)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| cts_core::codex::start_cwd(&t))
+        .unwrap_or_else(|| session.cwd.clone())
+}
+
+fn herdr_pane_for_session(state: &AppState, session_id: &str) -> Option<(String, String)> {
+    herdr_pane(session_id).or_else(|| {
+        let session = state.db.lock().ok()?.get_session(session_id).ok()??;
+        unidentified_herdr_pane(session.agent, &pane_cwd(&session))
+    })
+}
+
 /// Closes the herdr workspace the session runs in (its record stays, so
 /// `claude --resume` brings it back). False when herdr does not host it.
 fn close_herdr_workspace(session_id: &str) -> Result<bool, String> {
@@ -450,6 +489,11 @@ fn close_herdr_workspace(session_id: &str) -> Result<bool, String> {
 /// returns the herdr session it is in.
 fn focus_herdr_pane(session_id: &str) -> Option<String> {
     let (name, pane) = herdr_pane(session_id)?;
+    cli("herdr").args(["--session", &name, "agent", "focus", &pane]).status().is_ok_and(|s| s.success()).then_some(name)
+}
+
+fn focus_herdr_pane_for_session(state: &AppState, session_id: &str) -> Option<String> {
+    let (name, pane) = herdr_pane_for_session(state, session_id)?;
     cli("herdr").args(["--session", &name, "agent", "focus", &pane]).status().is_ok_and(|s| s.success()).then_some(name)
 }
 
@@ -694,7 +738,7 @@ fn herdr_attach_run(name: String) -> TerminalRun {
 #[tauri::command(async)]
 fn terminal_resume(state: State<AppState>, session_id: String, desktop: bool, attach_only: Option<bool>) -> Result<Option<TerminalRun>, String> {
     let attempts = if attach_only == Some(true) { HERDR_ATTACH_RETRIES } else { 1 };
-    if let Some(name) = retry_find(HERDR_ATTACH_RETRY_INTERVAL, attempts, || focus_herdr_pane(&session_id)) {
+    if let Some(name) = retry_find(HERDR_ATTACH_RETRY_INTERVAL, attempts, || focus_herdr_pane_for_session(&state, &session_id)) {
         return Ok(Some(herdr_attach_run(name)));
     }
     if attach_only == Some(true) {
@@ -2819,6 +2863,11 @@ fn notify_review_requests(app: &AppHandle, db: &Db, seeded: &mut bool) -> Result
 /// Records every session `claude agents` reports, so sessions started before
 /// the hooks were installed still reach the inbox, and ends local sessions
 /// that are no longer reported.
+fn infer_missing_session_ended(session: &Session, now: i64) -> bool {
+    let grace = if session.agent == cts_core::Agent::Codex { CODEX_MISSING_GRACE_SECS } else { DISCOVER_GRACE_SECS };
+    now - session.state_at > grace
+}
+
 fn discover_sessions(db: &Db, with_agents: bool) -> Result<(), String> {
     // Without `claude agents` only herdr's states are read, and nothing is ended.
     let live = if with_agents {
@@ -2852,10 +2901,12 @@ fn discover_sessions(db: &Db, with_agents: bool) -> Result<(), String> {
     // herdr watches the terminal itself, so its state is current and wins for
     // the sessions it hosts, hooks or not.
     let mut in_herdr: HashSet<String> = HashSet::new();
+    let mut unidentified = Vec::new();
     if let Ok(table) = cli("herdr").args(["session", "list"]).output() {
         for name in cts_core::herdr::running_sessions(&String::from_utf8_lossy(&table.stdout)) {
             let Ok(out) = cli("herdr").args(["--session", &name, "agent", "list"]).output() else { continue };
             let Ok(agents) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { continue };
+            unidentified.extend(cts_core::herdr::unidentified_agent_states(&agents));
             for cts_core::herdr::AgentState { session_id: id, agent, cwd, state, unseen, .. } in cts_core::herdr::agent_states(&agents) {
                 let known = db.get_session(&id).map_err(err)?;
                 let unread = known.as_ref().is_some_and(|k| k.unread);
@@ -2889,12 +2940,23 @@ fn discover_sessions(db: &Db, with_agents: bool) -> Result<(), String> {
             }
         }
     }
+    let known_live = db.live_local_sessions().map_err(err)?;
+    let at_pane: Vec<Session> = known_live.iter().cloned().map(|s| Session { cwd: pane_cwd(&s), ..s }).collect();
+    for (id, state) in cts_core::herdr::match_unidentified_sessions(&unidentified, &at_pane) {
+        if known_live.iter().find(|s| s.session_id == id).is_some_and(|s| s.state != state) {
+            let cwd = known_live.iter().find(|s| s.session_id == id).map(|s| s.cwd.as_str()).unwrap_or_default();
+            db.record_session(&id, cwd, state).map_err(err)?;
+        }
+        in_herdr.insert(id);
+    }
     if !with_agents {
         return Ok(());
     }
     let listed: HashSet<&str> = live.iter().map(|s| s.session_id.as_str()).chain(in_herdr.iter().map(String::as_str)).collect();
-    for k in db.live_local_sessions().map_err(err)? {
-        if !listed.contains(k.session_id.as_str()) && now - k.state_at > DISCOVER_GRACE_SECS {
+    for k in known_live {
+        // Codex's Herdr detection can briefly omit an id-less pane, which must
+        // not turn a live session into ended (hence its longer grace).
+        if !listed.contains(k.session_id.as_str()) && infer_missing_session_ended(&k, now) {
             db.record_session(&k.session_id, &k.cwd, SessionState::Ended).map_err(err)?;
         }
     }
@@ -3477,6 +3539,20 @@ mod tests {
         });
         assert_eq!(found.as_deref(), Some("implement"));
         assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn a_missing_codex_is_inferred_to_have_ended_only_after_a_long_while() {
+        let session = |agent| Session {
+            session_id: "s".into(), title: None, todo_id: None, cwd: "/repo".into(), state: SessionState::Idle, state_at: 0,
+            repos: vec![], branch: None, started_at: 0, unread: false, agent, review_url: None, hidden: false, question: None,
+            review_auto: false, desktop: false, routine: false,
+        };
+
+        assert!(!infer_missing_session_ended(&session(cts_core::Agent::Codex), DISCOVER_GRACE_SECS + 1));
+        assert!(!infer_missing_session_ended(&session(cts_core::Agent::Codex), CODEX_MISSING_GRACE_SECS));
+        assert!(infer_missing_session_ended(&session(cts_core::Agent::Codex), CODEX_MISSING_GRACE_SECS + 1));
+        assert!(infer_missing_session_ended(&session(cts_core::Agent::Claude), DISCOVER_GRACE_SECS + 1));
     }
 
     #[test]
