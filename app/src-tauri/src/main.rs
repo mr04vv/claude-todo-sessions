@@ -56,10 +56,8 @@ const EXTRA_REPO_ROOTS: &[&str] = &["Works/Atrae"];
 /// Folder (under $HOME) a quick claude without one starts in: Claude Code
 /// never keeps its trust of $HOME itself, so it would ask at every start there.
 const QUICK_DIR: &str = "src";
-/// A quick Codex waits at most this long for Haiku to choose its checkout.
-const QUICK_CWD_TIMEOUT: Duration = Duration::from_secs(20);
-const QUICK_CWD_MODEL: &str = "haiku";
 const QUICK_REPO_ALIAS_MIN_CHARS: usize = 4;
+const QUICK_REPO_FUZZY_MIN_CHARS: usize = 6;
 /// Terminal app hosting herdr, brought forward when a session is focused there.
 const TERMINAL_APP: &str = "Ghostty";
 
@@ -567,39 +565,53 @@ fn prompt_contains_repo(prompt: &str, repo: &str) -> bool {
     })
 }
 
+fn one_edit_apart(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let (mut ai, mut bi, mut edits) = (0, 0, 0);
+    while ai < a.len() && bi < b.len() {
+        if a[ai] == b[bi] {
+            ai += 1;
+            bi += 1;
+            continue;
+        }
+        edits += 1;
+        if edits > 1 {
+            return false;
+        }
+        match a.len().cmp(&b.len()) {
+            std::cmp::Ordering::Greater => ai += 1,
+            std::cmp::Ordering::Less => bi += 1,
+            std::cmp::Ordering::Equal => {
+                ai += 1;
+                bi += 1;
+            }
+        }
+    }
+    edits + usize::from(ai < a.len() || bi < b.len()) == 1
+}
+
 fn repo_named_in_prompt(prompt: &str, repos: &[LocalRepo]) -> Option<String> {
+    let words: Vec<String> = prompt
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
     let matches: Vec<&LocalRepo> = repos
         .iter()
         .filter(|repo| {
             let name = repo.key.rsplit('/').next().unwrap_or(&repo.key);
             let alias = name.rsplit(['-', '_']).next().filter(|alias| alias.chars().count() >= QUICK_REPO_ALIAS_MIN_CHARS);
+            let fuzzy = (name.len() >= QUICK_REPO_FUZZY_MIN_CHARS).then(|| name.to_lowercase()).is_some_and(|name| words.iter().any(|word| one_edit_apart(word, &name)));
             prompt_contains_repo(prompt, &repo.key)
                 || prompt_contains_repo(prompt, name)
                 || alias.is_some_and(|alias| prompt_contains_repo(prompt, alias))
+                || fuzzy
         })
         .collect();
     (matches.len() == 1).then(|| matches[0].path.clone())
-}
-
-fn chosen_repo(answer: &serde_json::Value, repos: &[LocalRepo]) -> Option<String> {
-    let path = answer["path"].as_str().filter(|p| !p.is_empty())?;
-    repos.iter().find(|repo| repo.path == path).map(|repo| repo.path.clone())
-}
-
-fn ask_quick_repo(prompt: &str, repos: &[LocalRepo]) -> Result<Option<String>, String> {
-    let choices: Vec<&str> = std::iter::once("").chain(repos.iter().map(|repo| repo.path.as_str())).collect();
-    let schema = serde_json::json!({
-        "type": "object",
-        "properties": { "path": { "type": "string", "enum": choices } },
-        "required": ["path"],
-        "additionalProperties": false
-    });
-    let candidates = repos.iter().map(|repo| format!("- {}: {}", repo.key, repo.path)).collect::<Vec<_>>().join("\n");
-    let ask = format!(
-        "次の依頼を実行する作業ディレクトリを、候補から1つ選んでください。依頼が特定のリポジトリを明確に指していない場合は path を空文字にしてください。\n\n候補:\n{candidates}\n\n依頼:\n<prompt>{prompt}</prompt>"
-    );
-    let answer = ask::claude_within(&ask, Some(&schema), Some(QUICK_CWD_MODEL), None, QUICK_CWD_TIMEOUT)?;
-    Ok(chosen_repo(&answer, repos))
 }
 
 fn quick_agent_cwd(prompt: Option<&str>, cwd: Option<String>, agent: Option<cts_core::Agent>) -> Option<String> {
@@ -611,16 +623,7 @@ fn quick_agent_cwd(prompt: Option<&str>, cwd: Option<String>, agent: Option<cts_
     if let Some(path) = repo_named_in_prompt(prompt, &repos) {
         return Some(path);
     }
-    if repos.is_empty() {
-        return None;
-    }
-    match ask_quick_repo(prompt, &repos) {
-        Ok(path) => path,
-        Err(e) => {
-            eprintln!("quick Codex cwd: {e}");
-            None
-        }
-    }
+    None
 }
 
 /// Where a quick run starts: `cwd` when it is a folder, else QUICK_DIR under
@@ -3446,21 +3449,23 @@ mod tests {
     }
 
     #[test]
-    fn an_ambiguous_repo_name_is_left_for_haiku() {
+    fn a_one_character_typo_in_a_repo_name_is_still_picked() {
+        let repos = vec![
+            LocalRepo { key: "EdV4H/dotfiles".into(), path: "/src/dotfiles".into() },
+            LocalRepo { key: "mr04vv/kondate-calendar".into(), path: "/src/kondate-calendar".into() },
+        ];
+
+        assert_eq!(repo_named_in_prompt("dotflesでhammerspoonの設定を調整して", &repos).as_deref(), Some("/src/dotfiles"));
+    }
+
+    #[test]
+    fn an_ambiguous_repo_name_is_left_unresolved() {
         let repos = vec![
             LocalRepo { key: "wevox/cerberus".into(), path: "/src/cerberus".into() },
             LocalRepo { key: "example/cerberus".into(), path: "/work/cerberus".into() },
         ];
 
         assert_eq!(repo_named_in_prompt("cerberusを直して", &repos), None);
-    }
-
-    #[test]
-    fn haikus_repo_choice_must_be_one_of_the_candidates() {
-        let repos = vec![LocalRepo { key: "wevox/cerberus".into(), path: "/src/cerberus".into() }];
-        assert_eq!(chosen_repo(&serde_json::json!({"path": "/src/cerberus"}), &repos).as_deref(), Some("/src/cerberus"));
-        assert_eq!(chosen_repo(&serde_json::json!({"path": "/tmp/not-offered"}), &repos), None);
-        assert_eq!(chosen_repo(&serde_json::json!({"path": ""}), &repos), None);
     }
 
     #[test]
