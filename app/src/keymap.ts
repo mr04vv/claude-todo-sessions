@@ -365,6 +365,9 @@ export function opensWithCtrl(e: KeyboardEvent): boolean {
   return OPENING.some((a) => matches(plain, a));
 }
 
+/// Whether a terminal link click asks for the default browser.
+export const terminalClickOpensOutside = (e: Pick<MouseEvent, "metaKey" | "shiftKey" | "ctrlKey">) => e.metaKey && (e.shiftKey || e.ctrlKey);
+
 const GLYPHS: Record<string, string> = { cmd: "⌘", ctrl: "⌃", alt: "⌥", shift: "⇧" };
 const KEY_NAMES: Record<string, string> = { ArrowUp: "↑", ArrowDown: "↓", ArrowLeft: "←", ArrowRight: "→", Enter: "Enter", Escape: "Esc", " ": "Space", Backspace: "⌫", Tab: "Tab" };
 

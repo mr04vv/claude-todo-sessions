@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { opensWithCtrl } from "./keymap.ts";
+import { opensWithCtrl, terminalClickOpensOutside } from "./keymap.ts";
 import { fileUrl, pathOfFileUrl } from "./tabs.ts";
 
 const key = (k: string, mods: Partial<Record<"ctrlKey" | "metaKey" | "shiftKey" | "altKey", boolean>> = {}) =>
@@ -26,4 +26,12 @@ test("ctrl keeps its own keys, and nothing without ctrl changes", () => {
   assert.ok(!opensWithCtrl(key("h", { ctrlKey: true })), "⌃h moves the typing");
   assert.ok(!opensWithCtrl(key("d", { ctrlKey: true })), "d forgets: never by ctrl");
   assert.ok(!opensWithCtrl(key("Control", { ctrlKey: true })));
+});
+
+test("shift-command clicking a terminal link opens outside", () => {
+  const click = (mods: Partial<Pick<MouseEvent, "metaKey" | "shiftKey" | "ctrlKey">>) => ({ metaKey: false, shiftKey: false, ctrlKey: false, ...mods });
+  assert.ok(terminalClickOpensOutside(click({ metaKey: true, shiftKey: true })));
+  assert.ok(terminalClickOpensOutside(click({ metaKey: true, ctrlKey: true })));
+  assert.ok(!terminalClickOpensOutside(click({ metaKey: true })));
+  assert.ok(!terminalClickOpensOutside(click({ shiftKey: true })));
 });

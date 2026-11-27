@@ -10,7 +10,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import "@xterm/xterm/css/xterm.css";
 import { noteFocusRequest, takeFocusWish } from "./focus";
-import { allKeys, matches, matchesCombo } from "./keymap";
+import { allKeys, matches, matchesCombo, terminalClickOpensOutside } from "./keymap";
 import { KittyFlags, kittyChord } from "./kitty";
 import { asOutside } from "./outside";
 import { findUrls } from "./links";
@@ -156,15 +156,15 @@ interface MarkedLink {
 const MARKED_LINKS = 200;
 const entries = new Map<string, Entry>();
 
-/// Opens a link from a terminal: beside it (作業's right), or in the browser space (`browser`).
+/// Opens a link from a terminal: beside it (作業's right), or in the default browser.
 let linkOpener: ((url: string, browser: boolean) => void) | null = null;
 export const setTerminalLinkOpener = (open: typeof linkOpener) => void (linkOpener = open);
-/// ⌘-click opens a link beside the terminal, ⌘⇧-click in the browser space;
-/// with ctrl too, in the default browser.
+/// ⌘-click opens a link beside the terminal; ⌘⇧-click (or ctrl too)
+/// opens it in the default browser.
 const openClicked = (ev: MouseEvent, url: string) => {
   if (!ev.metaKey) return;
-  const open = () => linkOpener?.(url, ev.shiftKey);
-  if (ev.ctrlKey) asOutside(open);
+  const open = () => linkOpener?.(url, false);
+  if (terminalClickOpensOutside(ev)) asOutside(open);
   else open();
 };
 
