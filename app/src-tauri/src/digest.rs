@@ -125,7 +125,7 @@ fn start_session(app: &AppHandle, title: &str, file: &str, brief: &str) -> Resul
     let command = digest::session_command(&session, &dir.to_string_lossy(), &path.to_string_lossy());
     let cwd = crate::home().to_string_lossy().to_string();
     state.db.lock().map_err(err)?.register_session(&session, &cwd, title, None).map_err(err)?;
-    crate::start_in_herdr(&state, &cwd, title, &command, false, false).or_else(|herdr| crate::start_in_ghostty(&cwd, &command).map_err(|e| format!("{herdr} / {e}")))?;
+    crate::start_in_herdr(&state, &cwd, title, &command, false, false)?;
     Ok(session)
 }
 

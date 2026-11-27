@@ -506,7 +506,7 @@ fn fix_in_session(state: State<AppState>, session_id: String, todo_id: i64) -> R
     } else {
         let TerminalRun { cwd, title, command, .. } = resume_run(&state, &session_id)?;
         let command = format!("{command} {}", launch::shell_quote(&prompt));
-        start_in_herdr(&state, &cwd, &title, &command, false, todo.parent_id.is_some()).or_else(|herdr_err| start_in_ghostty(&cwd, &command).map_err(|e| format!("{herdr_err} / {e}")))?;
+        start_in_herdr(&state, &cwd, &title, &command, false, todo.parent_id.is_some())?;
     }
     Ok(FixSent { sent: true, prompt })
 }
@@ -520,7 +520,7 @@ fn quick_claude(state: State<AppState>, prompt: Option<String>, cwd: Option<Stri
     let cwd = quick_agent_cwd(prompt.as_deref(), cwd, agent);
     let TerminalRun { cwd, title: label, command, .. } = quick_agent_run(prompt.as_deref(), cwd, title, agent, &options.unwrap_or_default());
     // Started behind: neither herdr's view nor the terminal app comes forward (opening it does).
-    start_in_herdr(&state, &cwd, &label, &command, false, false).or_else(|herdr_err| start_in_ghostty(&cwd, &command).map_err(|e| format!("{herdr_err} / {e}")))
+    start_in_herdr(&state, &cwd, &label, &command, false, false)
 }
 
 /// A plain `claude` (at home unless `cwd` is given), with the prompt if one
@@ -917,7 +917,7 @@ enum ReviewRunner {
 
 /// Reviews the PR at `url` in a session linked to no todo, started behind
 /// (nothing comes forward): on Cloud, or in a herdr workspace not shown
-/// (Ghostty when herdr is down) in the repository's folder `cwd`. With `auto`
+/// in the repository's folder `cwd`. With `auto`
 /// it submits on its own. Returns its session id (Codex picks its own, which
 /// herdr reports: `discover_sessions` knows it by its prompt).
 #[tauri::command(async)]
@@ -946,7 +946,7 @@ fn start_review(state: State<AppState>, url: String, repo: String, title: String
         db.set_session_title(id, &title).map_err(err)?;
         db.record_review_session(id, &url, auto).map_err(err)?;
     }
-    start_in_herdr(&state, &cwd, &label, &command, false, false).or_else(|herdr_err| start_in_ghostty(&cwd, &command).map_err(|e| format!("{herdr_err} / {e}")))?;
+    start_in_herdr(&state, &cwd, &label, &command, false, false)?;
     Ok(session)
 }
 
@@ -1076,15 +1076,6 @@ fn set_herdr_session(state: State<AppState>, name: Option<String>) -> Result<(),
     Ok(())
 }
 
-// ponytail: Ghostty fallback is unverified; replace the flags if Ghostty rejects them.
-fn start_in_ghostty(cwd: &str, command: &str) -> Result<(), String> {
-    let status = cli("open")
-        .args(["-na", "Ghostty", "--args", &format!("--working-directory={cwd}"), "-e", "sh", "-lc", command])
-        .status()
-        .map_err(err)?;
-    status.success().then_some(()).ok_or_else(|| format!("Ghostty failed: {status}"))
-}
-
 /// A command for a terminal, where to run it and what to call its tab.
 #[derive(Serialize)]
 struct TerminalRun {
@@ -1126,15 +1117,12 @@ fn prepare_terminal(state: &AppState, todo_id: i64, opts: &StartOptions, body: O
     Ok(TerminalRun { cwd, title: todo.title, command, session: Some(session_id), herdr: None })
 }
 
-/// Starts `claude --session-id` for the todo in herdr (Ghostty if herdr is
+/// Starts `claude --session-id` for the todo in herdr (an error if herdr is
 /// down), linked before it starts. `focus` brings the new workspace forward.
 /// Returns the session's id.
 fn launch_terminal(state: &AppState, todo_id: i64, focus: bool, opts: &StartOptions, body: Option<String>) -> Result<String, String> {
     let TerminalRun { cwd, title, command, session, .. } = prepare_terminal(state, todo_id, opts, body)?;
-    start_in_herdr(state, &cwd, &title, &command, focus, is_subtask(state, Some(todo_id))).or_else(|herdr_err| {
-        start_in_ghostty(&cwd, &format!("cd {} && {command}", launch::shell_quote(&cwd)))
-            .map_err(|e| format!("{herdr_err} / {e}"))
-    })?;
+    start_in_herdr(state, &cwd, &title, &command, focus, is_subtask(state, Some(todo_id)))?;
     Ok(session.unwrap_or_default())
 }
 
