@@ -27,6 +27,12 @@ define_class!(
     unsafe impl NSObjectProtocol for BannerClicks {}
 
     unsafe impl NSUserNotificationCenterDelegate for BannerClicks {
+        // Without this macOS keeps a notification out of sight while the app is frontmost.
+        #[unsafe(method(userNotificationCenter:shouldPresentNotification:))]
+        fn should_present(&self, _center: &NSUserNotificationCenter, _notification: &NSUserNotification) -> bool {
+            true
+        }
+
         #[unsafe(method(userNotificationCenter:didActivateNotification:))]
         fn did_activate(&self, center: &NSUserNotificationCenter, notification: &NSUserNotification) {
             center.removeDeliveredNotification(notification);
