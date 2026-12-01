@@ -1772,3 +1772,13 @@ fn a_review_draft_waits_until_it_is_submitted_and_is_never_collected_twice() {
     db.add_review_draft("s1", pr, "{}").unwrap();
     assert!(db.review_drafts().unwrap().is_empty(), "taking it again changes nothing");
 }
+
+#[test]
+fn a_pr_is_reviewed_once_a_review_session_was_started_for_it() {
+    let (_d, db) = open();
+    let pr = "https://github.com/o/r/pull/1";
+    assert!(!db.has_review_session_for(pr).unwrap());
+    db.record_review_session("r1", pr, false).unwrap();
+    assert!(db.has_review_session_for(pr).unwrap());
+    assert!(!db.has_review_session_for("https://github.com/o/r/pull/2").unwrap());
+}

@@ -1024,12 +1024,29 @@ fn run_review(state: &AppState, req: ReviewRequest, rereview: bool) -> Result<Op
 
 /// Marks the PR to be reviewed on its own whenever the user is asked again,
 /// with `settings` (the `start_review` request as JSON); None unmarks it.
+/// With `start_now` a request already asking is reviewed at once, not only the next.
 #[tauri::command(async)]
-fn set_auto_review(state: State<AppState>, url: String, settings: Option<String>) -> Result<(), String> {
+fn set_auto_review(app: AppHandle, state: State<AppState>, url: String, settings: Option<String>, start_now: bool) -> Result<(), String> {
     if let Some(settings) = &settings {
         serde_json::from_str::<ReviewRequest>(settings).map_err(|e| format!("auto review settings: {e}"))?;
     }
-    state.db.lock().map_err(err)?.set_auto_review(&url, settings.as_deref()).map_err(err)
+    state.db.lock().map_err(err)?.set_auto_review(&url, settings.as_deref()).map_err(err)?;
+    if start_now && settings.is_some() {
+        start_asking_reviews(&app, |p| p.url == url)?;
+    }
+    Ok(())
+}
+
+/// Starts the reviews of the PRs that already ask the user (and `which`
+/// picks), as marking them for auto review means: not only the next request.
+fn start_asking_reviews(app: &AppHandle, which: impl Fn(&PrView) -> bool) -> Result<(), String> {
+    let db = open_db()?;
+    for p in review_requests()?.iter().filter(|p| which(p)) {
+        if let Err(e) = start_auto_review(app, &db, &p.repo, &p.url, &p.title) {
+            eprintln!("auto review {}: {e}", p.url);
+        }
+    }
+    Ok(())
 }
 
 /// The PRs marked for auto review.
@@ -1042,11 +1059,15 @@ fn auto_review_urls(state: State<AppState>) -> Result<Vec<String>, String> {
 /// starts on its own, with `settings` (a `ReviewRequest` as JSON whose `url`
 /// and `title` are replaced by each PR's); None unmarks it.
 #[tauri::command(async)]
-fn set_auto_review_repo(state: State<AppState>, repo: String, settings: Option<String>) -> Result<(), String> {
+fn set_auto_review_repo(app: AppHandle, state: State<AppState>, repo: String, settings: Option<String>, start_now: bool) -> Result<(), String> {
     if let Some(settings) = &settings {
         serde_json::from_str::<ReviewRequest>(settings).map_err(|e| format!("auto review settings: {e}"))?;
     }
-    state.db.lock().map_err(err)?.set_auto_review_repo(&repo, settings.as_deref()).map_err(err)
+    state.db.lock().map_err(err)?.set_auto_review_repo(&repo, settings.as_deref()).map_err(err)?;
+    if start_now && settings.is_some() {
+        start_asking_reviews(&app, |p| p.repo == repo)?;
+    }
+    Ok(())
 }
 
 /// The repositories marked for auto review.
@@ -3014,7 +3035,8 @@ fn start_auto_review(app: &AppHandle, db: &Db, repo: &str, url: &str, title: &st
     let mut req: ReviewRequest = serde_json::from_str(&settings).map_err(|e| format!("auto review settings: {e}"))?;
     req.url = url.into();
     req.title = format!("{REVIEW_TITLE_PREFIX}{title}");
-    run_review(&app.state::<AppState>(), req, true)?;
+    let rereview = db.has_review_session_for(url).map_err(err)?;
+    run_review(&app.state::<AppState>(), req, rereview)?;
     Ok(())
 }
 

@@ -2014,6 +2014,11 @@ impl Db {
         Ok(())
     }
 
+    /// Whether a review session was ever started for the PR (so a new one is a re-review).
+    pub fn has_review_session_for(&self, url: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS (SELECT 1 FROM review_sessions WHERE pr_url = ?1)", [url], |r| r.get(0))?)
+    }
+
     /// What the session asks (None clears it).
     pub fn set_session_question(&self, id: &str, question: Option<&str>) -> Result<()> {
         self.conn.execute("UPDATE sessions SET question = ?2 WHERE session_id = ?1", params![id, question])?;

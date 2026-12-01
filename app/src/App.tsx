@@ -4248,7 +4248,11 @@ const REVIEW_DRAFTS_POLL_MS = 5000;
 /// How a draft's event reads, in GitHub's words.
 const DRAFT_EVENT: Record<string, string> = { APPROVE: "Approve", REQUEST_CHANGES: "Request changes", COMMENT: "Comment" };
 
-const PR_FILTERS = ["all", "review", "mine"] as const;
+/// Renovate's PRs (updates to dependencies) are many and rarely need a close look, so they have a tab of their own.
+const RENOVATE_AUTHOR = /^(app\/)?renovate(\[bot\])?$/;
+const isRenovate = (p: { author: string }) => RENOVATE_AUTHOR.test(p.author);
+
+const PR_FILTERS = ["all", "review", "renovate", "mine"] as const;
 type PrFilter = (typeof PR_FILTERS)[number];
 
 /// Where a review asked of the user stands, by its session (`session`, to open).
@@ -4330,7 +4334,7 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
     JSON.stringify({ url: p.url, repo: p.repo, title: `${REVIEW_TITLE_PREFIX}${p.title}`, agent: prefs.agent, auto: prefs.auto, runner: prefs.runner, cwd: local.find((r) => r.key === p.repo)?.path ?? null, options: { model: picked.model || undefined, effort: picked.effort || undefined } });
   const setAutoReview = (p: ReviewTarget, on: boolean) =>
     run(async () => {
-      await api.setAutoReview(p.url, on ? autoSettings(p) : null);
+      await api.setAutoReview(p.url, on ? autoSettings(p) : null, on);
       setAutoUrls((prev) => {
         const next = new Set(prev);
         if (on) next.add(p.url);
@@ -4343,14 +4347,16 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
   const effortChoices = prefs.agent === "codex" ? ["", ...(codexModels.find((m) => m.id === picked.model)?.efforts ?? ["low", "medium", "high", "xhigh"])] : EFFORTS;
   const byRepo = (p: { repo: string }) => repoFilter === null || p.repo === repoFilter;
   const review = (prs?.review ?? []).filter(byRepo);
+  const humanReview = review.filter((p) => !isRenovate(p));
+  const renovateReview = review.filter(isRenovate);
   const mine = (prs?.mine ?? []).filter(byRepo);
   const todoOf = (url: string) => todos.find((t) => t.pr_url === url);
   // PRs whose review session is being started, so their button shows it.
   const { startReview, starting } = useReviewStarter(local, run);
   const now = Date.now() / 1000;
   const rowId = (kind: string, url: string) => `${kind}:${url}`;
-  const shownReview = filter !== "mine" ? review : [];
-  const shownMine = filter !== "review" ? mine : [];
+  const shownReview = filter === "all" ? [...humanReview, ...renovateReview] : filter === "review" ? humanReview : filter === "renovate" ? renovateReview : [];
+  const shownMine = filter === "all" || filter === "mine" ? mine : [];
   const startable = (p: Pr) => !starting.has(p.url) && reviewStanding(p, sessions, submitted, now, draftByUrl).word === "未着手";
   // ↑↓ or j k pick a PR (shown on the right), Enter is the detail's primary
   // button (start reviewing a request, have an own PR fixed); the other keys
@@ -4393,7 +4399,7 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
   useEffect(() => void api.autoReviewRepos().then((repos) => setAutoRepos(new Set(repos)), () => {}), []);
   const setAutoReviewRepo = (p: ReviewTarget, on: boolean) =>
     run(async () => {
-      await api.setAutoReviewRepo(p.repo, on ? autoSettings(p) : null);
+      await api.setAutoReviewRepo(p.repo, on ? autoSettings(p) : null, on);
       setAutoRepos((prev) => {
         const next = new Set(prev);
         if (on) next.add(p.repo);
@@ -4560,11 +4566,11 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
               ))}
             </select>
           </div>
-          <label className="toggle" title="この PR にまた依頼が来たとき（レビューを出したあと、再度依頼されたとき）、上の設定で自動的にレビューを始めます。アプリが起動している間だけ動きます">
+          <label className="toggle" title="チェックした時点で依頼が来ていれば、すぐ始めます。その後は、また依頼が来る（レビューを出したあと再度依頼される）たびに、上の設定で自動的にレビューを始めます。アプリが起動している間だけ動きます">
             <input type="checkbox" checked={autoUrls.has(p.url)} onChange={(ev) => setAutoReview(p, ev.target.checked)} />
             この PR は再レビュー依頼が来たら自動でレビューする
           </label>
-          <label className="toggle" title="このリポジトリで自分にレビュー依頼が来た PR は、新規でも再依頼でも、上の設定で自動的にレビューを始めます。アプリが起動している間だけ動きます">
+          <label className="toggle" title="チェックした時点で依頼が来ている PR はすぐ、その後に来た依頼は新規でも再依頼でも、上の設定で自動的にレビューを始めます（Renovate の PR も含みます）。アプリが起動している間だけ動きます">
             <input type="checkbox" checked={autoRepos.has(p.repo)} onChange={(ev) => setAutoReviewRepo(p, ev.target.checked)} />
             {p.repo} への依頼は全部自動でレビューする
           </label>
@@ -4660,7 +4666,10 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
             すべて
           </button>
           <button className={filter === "review" ? "on" : ""} aria-pressed={filter === "review"} onClick={() => setFilter("review")}>
-            レビュー依頼 {review.length}
+            レビュー依頼 {humanReview.length}
+          </button>
+          <button className={filter === "renovate" ? "on" : ""} aria-pressed={filter === "renovate"} onClick={() => setFilter("renovate")}>
+            Renovate {renovateReview.length}
           </button>
           <button className={filter === "mine" ? "on" : ""} aria-pressed={filter === "mine"} onClick={() => setFilter("mine")}>
             自分の PR {mine.length}
@@ -4676,15 +4685,15 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
         <div className="pr-list" ref={list}>
           {prError && <p className="error-text pad">{prError}</p>}
           {!prs && !prError && <p className="muted pad">gh で取得しています…</p>}
-          {filter !== "mine" && (
+          {(filter === "all" || filter === "review") && (
             <section>
               <div className="section-head">
                 <b>レビュー依頼</b>
-                <span className="muted">{review.length}</span>
+                <span className="muted">{humanReview.length}</span>
               </div>
-              {prs && review.length === 0 && <p className="muted pad">ありません。</p>}
+              {prs && humanReview.length === 0 && <p className="muted pad">ありません。</p>}
               <ul className="rows">
-                {review.map((p) => {
+                {humanReview.map((p) => {
                   const st = reviewStanding(p, sessions, submitted, now, draftByUrl);
                   const id = rowId("review", p.url);
                   return (
@@ -4710,7 +4719,41 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
               </ul>
             </section>
           )}
-          {filter !== "review" && (
+          {(filter === "all" || filter === "renovate") && (
+            <section>
+              <div className="section-head">
+                <b>Renovate</b>
+                <span className="muted">{renovateReview.length}</span>
+              </div>
+              {prs && renovateReview.length === 0 && <p className="muted pad">ありません。</p>}
+              <ul className="rows">
+                {renovateReview.map((p) => {
+                  const st = reviewStanding(p, sessions, submitted, now, draftByUrl);
+                  const id = rowId("review", p.url);
+                  return (
+                    <li key={p.url} data-row={id} className={`row pr-row${id === cursorId ? " selected" : ""}`} onClick={() => setCursor(id)}>
+                      <span className={`state ${st.cls}`}>
+                        <i />
+                        {starting.has(p.url) ? "始めています…" : st.word}
+                      </span>
+                      <span className="pr-main">
+                        <span className="ellipsis">{p.title}</span>
+                        <span className="pr-meta">
+                          <span className="mono">
+                            {repoName(p.repo)}#{p.number}
+                          </span>
+                          <span>
+                            {p.author} から · {isoAgo(p.updated_at)}
+                          </span>
+                        </span>
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          )}
+          {(filter === "all" || filter === "mine") && (
             <section>
               <div className="section-head">
                 <b>自分の PR</b>

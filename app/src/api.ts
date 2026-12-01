@@ -551,11 +551,11 @@ export const api = {
   startReview: (r: { url: string; repo: string; title: string; agent: Agent; auto: boolean; runner: ReviewRunner; cwd?: string; options?: StartOptions }) =>
     invoke<string | null>("start_review", { ...r, cwd: r.cwd ?? null, options: r.options ?? null }),
   /// Marks a PR to be reviewed on its own whenever the user is asked again, with `settings` (the startReview request as JSON); null unmarks it.
-  setAutoReview: (url: string, settings: string | null) => invoke<void>("set_auto_review", { url, settings }),
+  setAutoReview: (url: string, settings: string | null, startNow = false) => invoke<void>("set_auto_review", { url, settings, startNow }),
   /// The PRs marked for auto review.
   autoReviewUrls: () => invoke<string[]>("auto_review_urls"),
   /// Marks a repository (owner/name) so each review asked of the user in it starts on its own; settings as for setAutoReview, null unmarks it.
-  setAutoReviewRepo: (repo: string, settings: string | null) => invoke<void>("set_auto_review_repo", { repo, settings }),
+  setAutoReviewRepo: (repo: string, settings: string | null, startNow = false) => invoke<void>("set_auto_review_repo", { repo, settings, startNow }),
   /// The repositories marked for auto review.
   autoReviewRepos: () => invoke<string[]>("auto_review_repos"),
   /// The reviews Cloud sessions handed back, waiting to be submitted.
