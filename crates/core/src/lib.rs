@@ -686,6 +686,14 @@ CREATE TABLE IF NOT EXISTS auto_review_repos (
     settings TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+-- The review a Cloud session handed back (see transcript::review_draft);
+-- kept once submitted so the session's last message is not taken twice.
+CREATE TABLE IF NOT EXISTS review_drafts (
+    session_id TEXT PRIMARY KEY,
+    pr_url TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    submitted_at INTEGER
+);
 CREATE TABLE IF NOT EXISTS session_hidden (
     session_id TEXT PRIMARY KEY,
     hidden_at INTEGER NOT NULL
@@ -1981,6 +1989,29 @@ impl Db {
         let mut stmt = self.conn.prepare("SELECT repo FROM auto_review_repos ORDER BY created_at, rowid")?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Keeps the review a session handed back, unless it already has one.
+    pub fn add_review_draft(&self, session_id: &str, url: &str, payload: &str) -> Result<()> {
+        self.conn.execute("INSERT OR IGNORE INTO review_drafts (session_id, pr_url, payload) VALUES (?1, ?2, ?3)", params![session_id, url, payload])?;
+        Ok(())
+    }
+
+    /// Whether the session's review was taken (submitted or not).
+    pub fn has_review_draft(&self, session_id: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS (SELECT 1 FROM review_drafts WHERE session_id = ?1)", [session_id], |r| r.get(0))?)
+    }
+
+    /// The reviews waiting to be submitted: session id, PR, payload.
+    pub fn review_drafts(&self) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self.conn.prepare("SELECT session_id, pr_url, payload FROM review_drafts WHERE submitted_at IS NULL ORDER BY rowid")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mark_review_draft_submitted(&self, session_id: &str) -> Result<()> {
+        self.conn.execute("UPDATE review_drafts SET submitted_at = ?2 WHERE session_id = ?1", params![session_id, now()])?;
+        Ok(())
     }
 
     /// What the session asks (None clears it).

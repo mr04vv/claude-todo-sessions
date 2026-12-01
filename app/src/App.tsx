@@ -32,6 +32,7 @@ import {
   OPEN_SLACK_EVENT,
   BROWSER_TRANSLATED_EVENT,
   type ReviewRunner,
+  type ReviewDraft,
   LOGIN_CAPTURED_EVENT,
   FOCUS_APP_EVENT,
   PAGE_FOCUSED_EVENT,
@@ -4242,14 +4243,20 @@ function useReviewStarter(local: LocalRepo[], run: (f: () => Promise<unknown>) =
   return { startReview, starting };
 }
 
+/// How often the page asks for the reviews Cloud sessions handed back.
+const REVIEW_DRAFTS_POLL_MS = 5000;
+/// How a draft's event reads, in GitHub's words.
+const DRAFT_EVENT: Record<string, string> = { APPROVE: "Approve", REQUEST_CHANGES: "Request changes", COMMENT: "Comment" };
+
 const PR_FILTERS = ["all", "review", "mine"] as const;
 type PrFilter = (typeof PR_FILTERS)[number];
 
 /// Where a review asked of the user stands, by its session (`session`, to open).
-function reviewStanding(p: Pr, sessions: Session[], submitted: Map<string, string>, now: number): { word: string; cls: string; session?: Session; failed?: Session } {
+function reviewStanding(p: Pr, sessions: Session[], submitted: Map<string, string>, now: number, drafts: Map<string, ReviewDraft> = new Map()): { word: string; cls: string; session?: Session; failed?: Session } {
   const s = sessions.filter((x) => x.review_url === p.url && !x.hidden).sort((a, b) => b.state_at - a.state_at)[0];
   if (!s) return submitted.has(p.url) ? { word: `提出済み（${REVIEW_VERDICT[submitted.get(p.url)!] ?? submitted.get(p.url)}）`, cls: "state-merged" } : { word: "未着手", cls: "state-needs_input" };
   if (s.state === "needs_input") return { word: "返事待ち", cls: "state-needs_input", session: s };
+  if (drafts.has(p.url)) return { word: "提出待ち", cls: "state-needs_input", session: s };
   if (isFailedReview(s, now)) return { word: "失敗", cls: "state-ended", session: s, failed: s };
   return { word: s.review_auto ? "レビュー中（自動で提出）" : "レビュー中", cls: "state-running", session: s };
 }
@@ -4344,7 +4351,7 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
   const rowId = (kind: string, url: string) => `${kind}:${url}`;
   const shownReview = filter !== "mine" ? review : [];
   const shownMine = filter !== "review" ? mine : [];
-  const startable = (p: Pr) => !starting.has(p.url) && reviewStanding(p, sessions, submitted, now).word === "未着手";
+  const startable = (p: Pr) => !starting.has(p.url) && reviewStanding(p, sessions, submitted, now, draftByUrl).word === "未着手";
   // ↑↓ or j k pick a PR (shown on the right), Enter is the detail's primary
   // button (start reviewing a request, have an own PR fixed); the other keys
   // are its other buttons.
@@ -4372,6 +4379,15 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
     },
   );
   const pickedReview = shownReview.find((p) => rowId("review", p.url) === cursorId);
+  // The reviews Cloud sessions handed back, waiting for the user to submit them.
+  const [drafts, setDrafts] = useState<ReviewDraft[]>([]);
+  const refreshDrafts = () => api.reviewDrafts().then(setDrafts, () => {});
+  useEffect(() => {
+    refreshDrafts();
+    const t = setInterval(refreshDrafts, REVIEW_DRAFTS_POLL_MS);
+    return () => clearInterval(t);
+  }, []);
+  const draftByUrl = new Map(drafts.map((d) => [d.url, d]));
   // Repositories whose every review request starts one on its own; their settings follow the page's choices too.
   const [autoRepos, setAutoRepos] = useState<Set<string>>(new Set());
   useEffect(() => void api.autoReviewRepos().then((repos) => setAutoRepos(new Set(repos)), () => {}), []);
@@ -4395,7 +4411,7 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
   }, [pickedAutoSettings]);
   const pickedMine = shownMine.find((p) => rowId("mine", p.url) === cursorId);
   const pickedPr = pickedReview ?? pickedMine;
-  const standing = pickedReview && reviewStanding(pickedReview, sessions, submitted, now);
+  const standing = pickedReview && reviewStanding(pickedReview, sessions, submitted, now, draftByUrl);
   const todo = pickedMine && todoOf(pickedMine.url);
   const latest = todo && [...todo.sessions].sort((a, b) => b.state_at - a.state_at)[0];
   const next = pickedMine && nextStep(pickedMine, todo?.id);
@@ -4481,6 +4497,25 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
           </div>
           <p className="muted">始めても、この画面とキーボードは動きません。セッションは作業の「レビュー」に並びます。</p>
         </div>
+        {draftByUrl.has(p.url) && (
+          <section className="pr-block">
+            <h3>レビュー案（{DRAFT_EVENT[draftByUrl.get(p.url)!.event] ?? draftByUrl.get(p.url)!.event}）</h3>
+            {draftByUrl.get(p.url)!.body && <p className="pr-body">{draftByUrl.get(p.url)!.body}</p>}
+            <ul className="draft-comments">
+              {draftByUrl.get(p.url)!.comments.map((c, i) => (
+                <li key={i}>
+                  <span className="mono">
+                    {c.path}:{c.line}
+                  </span>
+                  <p className="pr-body">{c.body}</p>
+                </li>
+              ))}
+            </ul>
+            <button className="primary" disabled={busy} onClick={() => run(async () => { await api.submitReviewDraft(draftByUrl.get(p.url)!.session_id); await refreshDrafts(); })}>
+              GitHub に提出する
+            </button>
+          </section>
+        )}
         <section className="pr-block">
           <h3>レビューを任せる</h3>
           <div className="review-prefs">
@@ -4650,7 +4685,7 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
               {prs && review.length === 0 && <p className="muted pad">ありません。</p>}
               <ul className="rows">
                 {review.map((p) => {
-                  const st = reviewStanding(p, sessions, submitted, now);
+                  const st = reviewStanding(p, sessions, submitted, now, draftByUrl);
                   const id = rowId("review", p.url);
                   return (
                     <li key={p.url} data-row={id} className={`row pr-row${id === cursorId ? " selected" : ""}`} onClick={() => setCursor(id)}>

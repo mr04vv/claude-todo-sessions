@@ -2747,6 +2747,82 @@ fn github_login() -> Option<String> {
     Some(LOGIN.get_or_init(|| login).clone())
 }
 
+/// Submits the review a Cloud session handed back (`payload`, a ReviewDraft
+/// as JSON) to the PR at `url` with the Mac's `gh`, as the user.
+fn post_review(url: &str, payload: &str) -> Result<(), String> {
+    let (repo, number) = cts_core::github::pr_ref(url).ok_or_else(|| format!("PR の URL ではありません: {url}"))?;
+    let file = std::env::temp_dir().join(format!("shosai-review-{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&file, payload).map_err(err)?;
+    let path = file.to_string_lossy().into_owned();
+    let posted = gh(&["api", &format!("repos/{repo}/pulls/{number}/reviews"), "--method", "POST", "--input", &path]);
+    let _ = std::fs::remove_file(&file);
+    posted.map(|_| ())
+}
+
+/// Takes the review each finished Cloud review session handed back, once;
+/// the ones that submit on their own go in at once. One that fails to go in
+/// stays for the user to submit.
+fn collect_review_drafts(db: &Db) {
+    let Ok(sessions) = db.unlinked_sessions() else { return };
+    for s in sessions.iter().filter(|s| matches!(s.state, SessionState::Idle | SessionState::Ended) && !s.hidden && launch::is_cloud_session(&s.session_id)) {
+        let Some(url) = review_pr(s) else { continue };
+        if db.has_review_draft(&s.session_id).unwrap_or(true) {
+            continue;
+        }
+        let Ok(entries) = cts_core::cloud::recent_entries(&s.session_id) else { continue };
+        let Some(draft) = cts_core::transcript::review_draft(&entries) else { continue };
+        let payload = draft.api_body().to_string();
+        if let Err(e) = db.add_review_draft(&s.session_id, &url, &payload) {
+            eprintln!("{e}");
+            continue;
+        }
+        if s.review_auto {
+            match post_review(&url, &payload) {
+                Ok(()) => {
+                    let _ = db.mark_review_draft_submitted(&s.session_id).map_err(|e| eprintln!("{e}"));
+                }
+                Err(e) => eprintln!("{e}"),
+            }
+        }
+    }
+}
+
+/// A review a Cloud session handed back, waiting for the user to submit it.
+#[derive(Serialize)]
+struct ReviewDraftView {
+    session_id: String,
+    url: String,
+    event: String,
+    body: String,
+    comments: Vec<cts_core::transcript::DraftComment>,
+}
+
+#[tauri::command(async)]
+fn review_drafts(state: State<AppState>) -> Result<Vec<ReviewDraftView>, String> {
+    let rows = state.db.lock().map_err(err)?.review_drafts().map_err(err)?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(session_id, url, payload)| {
+            let d: cts_core::transcript::ReviewDraft = serde_json::from_str(&payload).ok()?;
+            Some(ReviewDraftView { session_id, url, event: d.event, body: d.body, comments: d.comments })
+        })
+        .collect())
+}
+
+/// Submits the session's review to GitHub, then puts the session away.
+#[tauri::command(async)]
+fn submit_review_draft(app: AppHandle, state: State<AppState>, session_id: String) -> Result<(), String> {
+    let (url, payload) = {
+        let db = state.db.lock().map_err(err)?;
+        db.review_drafts().map_err(err)?.into_iter().find(|(id, ..)| *id == session_id).map(|(_, url, payload)| (url, payload)).ok_or("提出待ちのレビューがありません")?
+    };
+    post_review(&url, &payload)?;
+    let db = state.db.lock().map_err(err)?;
+    db.mark_review_draft_submitted(&session_id).map_err(err)?;
+    clean_reviews(&app, &db);
+    Ok(())
+}
+
 /// Tells the page a review went in: `{url, title, verdict}` (APPROVED,
 /// CHANGES_REQUESTED or COMMENTED).
 const REVIEW_SUBMITTED_EVENT: &str = "review-submitted";
@@ -2800,6 +2876,7 @@ fn sync_github(app: &AppHandle, db: &Db, only: Option<i64>) {
     let todos: Vec<Todo> = todos.iter().filter_map(|t| db.get_todo(t.id).ok().flatten()).collect();
     refresh_states(db, &todos);
     if only.is_none() {
+        collect_review_drafts(db);
         clean_reviews(app, db);
     }
 }
@@ -3489,6 +3566,8 @@ fn main() {
             start_review,
             set_auto_review,
             auto_review_urls,
+            review_drafts,
+            submit_review_draft,
             set_auto_review_repo,
             auto_review_repos,
             stop_review,

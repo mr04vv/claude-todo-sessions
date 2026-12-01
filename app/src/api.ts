@@ -503,6 +503,15 @@ export interface Rect {
   viewport: number;
 }
 
+/// A review a Cloud session handed back (event: APPROVE, REQUEST_CHANGES or COMMENT).
+export interface ReviewDraft {
+  session_id: string;
+  url: string;
+  event: string;
+  body: string;
+  comments: { path: string; line: number; side: string; body: string }[];
+}
+
 export const api = {
   localRepos: () => invoke<LocalRepo[]>("local_repos"),
   createIssue: (todoId: number) => invoke<Todo>("create_issue", { todoId }),
@@ -549,6 +558,10 @@ export const api = {
   setAutoReviewRepo: (repo: string, settings: string | null) => invoke<void>("set_auto_review_repo", { repo, settings }),
   /// The repositories marked for auto review.
   autoReviewRepos: () => invoke<string[]>("auto_review_repos"),
+  /// The reviews Cloud sessions handed back, waiting to be submitted.
+  reviewDrafts: () => invoke<ReviewDraft[]>("review_drafts"),
+  /// Submits a session's review to GitHub (with the Mac's gh), then puts the session away.
+  submitReviewDraft: (sessionId: string) => invoke<void>("submit_review_draft", { sessionId }),
   /// Stops a review: archived on Cloud, its herdr workspace closed, off the lists.
   stopReview: (sessionId: string) => invoke<void>("stop_review", { sessionId }),
   /// Takes a session off the lists (a Local one, which cannot be archived from here).

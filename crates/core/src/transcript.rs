@@ -141,6 +141,61 @@ pub fn last_words<'a>(entries: impl IntoIterator<Item = &'a Value>) -> Option<St
     Some(if n > LAST_WORDS_MAX_CHARS { format!("…{}", line.chars().skip(n - LAST_WORDS_MAX_CHARS).collect::<String>()) } else { line })
 }
 
+/// The line before a Cloud review's result, which the app submits to GitHub.
+pub const REVIEW_MARKER: &str = "REVIEW_JSON";
+const JSON_FENCE: &str = "```json";
+const FENCE: &str = "```";
+/// What GitHub takes as a review's `event`.
+const REVIEW_EVENTS: [&str; 3] = ["APPROVE", "REQUEST_CHANGES", "COMMENT"];
+
+fn right() -> String {
+    "RIGHT".into()
+}
+
+/// A review a Cloud session worked out, to submit with `gh api`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReviewDraft {
+    pub event: String,
+    pub body: String,
+    #[serde(default)]
+    pub comments: Vec<DraftComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DraftComment {
+    pub path: String,
+    pub line: u64,
+    /// RIGHT (the new code) unless it says LEFT.
+    #[serde(default = "right")]
+    pub side: String,
+    pub body: String,
+}
+
+impl ReviewDraft {
+    /// The body of `POST /repos/{owner}/{repo}/pulls/{n}/reviews`.
+    pub fn api_body(&self) -> Value {
+        serde_json::to_value(self).expect("a draft serializes")
+    }
+}
+
+/// The review a session handed back: the JSON block after `REVIEW_MARKER` in
+/// its last message, when it is complete and its event is one GitHub takes.
+/// Entries oldest first.
+pub fn review_draft<'a>(entries: impl IntoIterator<Item = &'a Value>) -> Option<ReviewDraft> {
+    let text = entries
+        .into_iter()
+        .filter(|e| e["type"] == "assistant")
+        .filter_map(|e| {
+            let texts: Vec<&str> = e["message"]["content"].as_array()?.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+            (!texts.is_empty()).then(|| texts.join("\n"))
+        })
+        .last()?;
+    let after = &text[text.rfind(REVIEW_MARKER)? + REVIEW_MARKER.len()..];
+    let block = &after[after.find(JSON_FENCE)? + JSON_FENCE.len()..];
+    let draft: ReviewDraft = serde_json::from_str(block[..block.find(FENCE)?].trim()).ok()?;
+    REVIEW_EVENTS.contains(&draft.event.as_str()).then_some(draft)
+}
+
 const ARTIFACT_PAGES: [&str; 2] = ["https://claude.ai/artifact/", "https://claude.ai/code/artifact/"];
 /// How the Artifact tool reports a publish: "Published <file> at <url> (…".
 const PUBLISHED: &str = "Published ";
@@ -304,6 +359,40 @@ mod tests {
 
     fn assistant(content: Value, usage: Value) -> Value {
         json!({"type": "assistant", "message": {"model": "claude-opus-5-5", "content": content, "usage": usage}})
+    }
+
+    fn said(text: &str) -> Value {
+        assistant(json!([{"type": "text", "text": text}]), json!({}))
+    }
+
+    #[test]
+    fn a_review_draft_is_the_json_block_after_the_marker_in_the_last_message() {
+        let entries = [
+            said("REVIEW_JSON\n```json\n{\"event\": \"APPROVE\", \"body\": \"古い\", \"comments\": []}\n```"),
+            said("指摘をまとめました。\n\nREVIEW_JSON\n```json\n{\"event\": \"REQUEST_CHANGES\", \"body\": \"直してください\", \"comments\": [{\"path\": \"a.rs\", \"line\": 3, \"body\": \"ここ\"}, {\"path\": \"b.rs\", \"line\": 9, \"side\": \"LEFT\", \"body\": \"そこ\"}]}\n```\n以上です。"),
+        ];
+        let d = review_draft(&entries).unwrap();
+        assert_eq!(d.event, "REQUEST_CHANGES");
+        assert_eq!(d.body, "直してください");
+        assert_eq!(d.comments.len(), 2);
+        assert_eq!(d.comments[0].side, "RIGHT", "the side defaults to the new code");
+        assert_eq!(d.comments[1].side, "LEFT");
+        assert_eq!(
+            d.api_body(),
+            json!({"event": "REQUEST_CHANGES", "body": "直してください", "comments": [
+                {"path": "a.rs", "line": 3, "side": "RIGHT", "body": "ここ"},
+                {"path": "b.rs", "line": 9, "side": "LEFT", "body": "そこ"},
+            ]})
+        );
+    }
+
+    #[test]
+    fn what_is_not_a_complete_review_is_not_a_draft() {
+        assert_eq!(review_draft(&[said("まだ読んでいます")]), None);
+        assert_eq!(review_draft(&[said("REVIEW_JSON\n```json\n{\"event\": \"MERGE\", \"body\": \"\", \"comments\": []}\n```")]), None, "an event GitHub does not take");
+        assert_eq!(review_draft(&[said("REVIEW_JSON\n```json\n{not json}\n```")]), None);
+        assert_eq!(review_draft(&[said("REVIEW_JSON\n```json\n{\"event\": \"COMMENT\", \"body\": \"\"")]), None, "a block left open");
+        assert_eq!(review_draft(&[said("REVIEW_JSON ```json {\"event\": \"COMMENT\", \"body\": \"x\", \"comments\": []} ```"), said("追記します")]), None, "only the last message counts");
     }
 
     #[test]

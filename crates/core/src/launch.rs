@@ -151,15 +151,21 @@ pub fn fix_prompt(pr_url: &str, ci: Option<&[String]>, changes: bool) -> String 
 /// known by it again (`review_of_prompt`).
 pub const AUTO_SUBMIT: &str = "レビューが終わったら、確認せずに GitHub に提出してください。ブロッカー（マージ前に直すべき問題）があれば Request changes、なければ Approve で、ブロッカーでない指摘はコメントとして添えてください。";
 const REVIEW_SUBMIT_HOW: &str = "指摘はインラインコメントと本文にまとめて提出してください（gh pr review、使えなければ GitHub のツール）。";
-/// On Cloud `gh pr review` is not what works, so the review goes in through the REST API.
-const REVIEW_SUBMIT_HOW_CLOUD: &str = "指摘はインラインコメントと本文にまとめて、`gh pr review` ではなく `gh api` で提出してください。`gh api repos/<owner>/<repo>/pulls/<番号>/reviews --method POST --input <JSONファイル>` に、`event`（APPROVE・REQUEST_CHANGES・COMMENT）、`body`、`comments`（各要素は `path`・`line`・`side`・`body`）を入れた JSON を渡します。";
+/// A Cloud session does not submit (its permissions refuse the write); it
+/// hands the review back as JSON and the app submits it from the Mac.
+const REVIEW_HAND_BACK: &str = "GitHub への提出はあなたはしないでください（gh pr review も gh api も使わず、提出しないでください）。レビューが終わったら、最後のメッセージに、REVIEW_JSON とだけ書いた行に続けて、次の形の JSON を ```json のコードブロックで出力してください。`event` はブロッカー（マージ前に直すべき問題）があれば REQUEST_CHANGES、なければ COMMENT か APPROVE。`comments` の各要素は `path`、`line`（新しいコードの行番号）、`side`（RIGHT か LEFT。省略すると RIGHT）、`body` で、差分に載っていない行にはコメントを付けず `body` にまとめてください。\n\nREVIEW_JSON\n```json\n{\"event\": \"COMMENT\", \"body\": \"全体への所見\", \"comments\": [{\"path\": \"src/a.rs\", \"line\": 12, \"body\": \"この行への指摘\"}]}\n```";
+/// Said of a Cloud review the app submits without asking (what
+/// `review_of_prompt` finds `auto` by, as it does AUTO_SUBMIT).
+const CLOUD_AUTO_NOTE: &str = "この結果は、確認なしでそのまま GitHub に提出されます。";
+const CLOUD_ASK_NOTE: &str = "この結果は、私が確認してから GitHub に提出します。";
 const CLAUDE_REVIEW: &str = "/review ";
 const CODEX_REVIEW: (&str, &str) = ("PR ", " をレビューしてください。");
 
 /// First prompt of a review of the PR at `url`. Claude runs its /review
 /// skill (which answers in English unless asked otherwise); Codex, without
-/// one, reads the PR with gh. On `cloud` it submits through `gh api`. With
-/// `auto` it submits on its own, else it asks how to submit first.
+/// one, reads the PR with gh. On `cloud` it submits nothing but hands the review back as JSON
+/// (`REVIEW_HAND_BACK`). With `auto` it submits on its own, else it asks how
+/// to submit first.
 pub fn review_prompt(url: &str, agent: crate::Agent, auto: bool, cloud: bool) -> String {
     let codex = agent == crate::Agent::Codex;
     let head = if codex {
@@ -167,6 +173,9 @@ pub fn review_prompt(url: &str, agent: crate::Agent, auto: bool, cloud: bool) ->
     } else {
         format!("{CLAUDE_REVIEW}{url} レビューは日本語で行い、指摘や結果もすべて日本語で書いてください。")
     };
+    if cloud {
+        return [head, (if auto { CLOUD_AUTO_NOTE } else { CLOUD_ASK_NOTE }).to_string(), REVIEW_HAND_BACK.to_string()].join("\n\n");
+    }
     let submit = if auto {
         AUTO_SUBMIT.to_string()
     } else {
@@ -175,14 +184,14 @@ pub fn review_prompt(url: &str, agent: crate::Agent, auto: bool, cloud: bool) ->
             if codex { "" } else { " AskUserQuestion で" }
         )
     };
-    [head, submit, (if cloud { REVIEW_SUBMIT_HOW_CLOUD } else { REVIEW_SUBMIT_HOW }).to_string()].join("\n\n")
+    [head, submit, REVIEW_SUBMIT_HOW.to_string()].join("\n\n")
 }
 
 /// The PR a review's first prompt is for, and whether it submits on its own.
 pub fn review_of_prompt(prompt: &str) -> Option<(String, bool)> {
     let rest = prompt.strip_prefix(CLAUDE_REVIEW).or_else(|| prompt.strip_prefix(CODEX_REVIEW.0).filter(|r| r.contains(CODEX_REVIEW.1)))?;
     let url = rest.split_whitespace().next()?;
-    (url.starts_with(GITHUB_HTTPS) && url.contains("/pull/")).then(|| (url.to_string(), prompt.contains(AUTO_SUBMIT)))
+    (url.starts_with(GITHUB_HTTPS) && url.contains("/pull/")).then(|| (url.to_string(), prompt.contains(AUTO_SUBMIT) || prompt.contains(CLOUD_AUTO_NOTE)))
 }
 
 /// A word for the shell, quoted as it is.
@@ -628,11 +637,11 @@ mod review_tests {
     }
 
     #[test]
-    fn a_cloud_review_submits_through_gh_api_not_gh_pr_review() {
-        let p = review_prompt(PR, Agent::Claude, true, true);
-        assert!(p.contains("gh api") && p.contains("/pulls/") && p.contains("/reviews"), "{p}");
-        assert!(p.contains("`gh pr review` ではなく"), "it says which not to use: {p}");
-        assert!(!p.contains(REVIEW_SUBMIT_HOW), "{p}");
+    fn a_cloud_review_hands_its_result_back_as_json_and_does_not_submit() {
+        let p = review_prompt(PR, Agent::Claude, false, true);
+        assert!(p.contains(crate::transcript::REVIEW_MARKER) && p.contains("```json") && p.contains("REQUEST_CHANGES"), "{p}");
+        assert!(p.contains("提出しないでください"), "{p}");
+        assert!(!p.contains("AskUserQuestion") && !p.contains(REVIEW_SUBMIT_HOW), "{p}");
         assert!(review_prompt(PR, Agent::Claude, true, false).contains(REVIEW_SUBMIT_HOW), "elsewhere it is still gh pr review");
     }
 

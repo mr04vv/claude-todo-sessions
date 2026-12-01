@@ -164,6 +164,14 @@ pub fn parse_my_prs(response: &Value) -> Vec<MyPr> {
         .collect()
 }
 
+/// The repository (`owner/name`) and number of the PR at `url`.
+pub fn pr_ref(url: &str) -> Option<(String, u64)> {
+    let mut parts = url.strip_prefix("https://github.com/")?.split('/');
+    let (owner, name, pull, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    (pull == "pull").then_some(())?;
+    Some((format!("{owner}/{name}"), number.parse().ok()?))
+}
+
 /// How a review session's work ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewOutcome {
@@ -188,6 +196,15 @@ pub fn review_outcome(view: &Value, me: &str, since: &str) -> Option<ReviewOutco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pr_url_gives_its_repository_and_number() {
+        assert_eq!(pr_ref("https://github.com/acme/web/pull/2139"), Some(("acme/web".to_string(), 2139)));
+        assert_eq!(pr_ref("https://github.com/acme/web/pull/2139/files"), Some(("acme/web".to_string(), 2139)));
+        assert_eq!(pr_ref("https://github.com/acme/web/issues/3"), None);
+        assert_eq!(pr_ref("https://example.com/acme/web/pull/3"), None);
+        assert_eq!(pr_ref("https://github.com/acme/web/pull/x"), None);
+    }
 
     #[test]
     fn a_review_is_done_once_the_user_submits_one_or_the_pr_closes() {

@@ -1757,3 +1757,18 @@ fn a_repo_marked_for_auto_review_keeps_its_settings_until_unmarked() {
     db.set_auto_review_repo("o/r", None).unwrap();
     assert_eq!(db.auto_review_repos().unwrap(), vec!["o/s".to_string()]);
 }
+
+#[test]
+fn a_review_draft_waits_until_it_is_submitted_and_is_never_collected_twice() {
+    let (_d, db) = open();
+    let pr = "https://github.com/o/r/pull/1";
+    assert!(!db.has_review_draft("s1").unwrap());
+    db.add_review_draft("s1", pr, "{\"event\":\"COMMENT\"}").unwrap();
+    assert!(db.has_review_draft("s1").unwrap());
+    assert_eq!(db.review_drafts().unwrap(), vec![("s1".to_string(), pr.to_string(), "{\"event\":\"COMMENT\"}".to_string())]);
+    db.mark_review_draft_submitted("s1").unwrap();
+    assert!(db.review_drafts().unwrap().is_empty(), "a submitted one is not waiting");
+    assert!(db.has_review_draft("s1").unwrap(), "but it is remembered, so the session's last message is not taken again");
+    db.add_review_draft("s1", pr, "{}").unwrap();
+    assert!(db.review_drafts().unwrap().is_empty(), "taking it again changes nothing");
+}
