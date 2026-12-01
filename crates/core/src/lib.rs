@@ -673,6 +673,19 @@ CREATE TABLE IF NOT EXISTS review_sessions (
     pr_url TEXT NOT NULL,
     auto INTEGER
 );
+-- PRs whose review starts on its own when asked again; `settings` is the
+-- app's start_review request as JSON.
+CREATE TABLE IF NOT EXISTS auto_reviews (
+    pr_url TEXT PRIMARY KEY,
+    settings TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+-- Repositories whose every review request starts a review on its own.
+CREATE TABLE IF NOT EXISTS auto_review_repos (
+    repo TEXT PRIMARY KEY,
+    settings TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS session_hidden (
     session_id TEXT PRIMARY KEY,
     hidden_at INTEGER NOT NULL
@@ -1926,6 +1939,48 @@ impl Db {
     pub fn record_review_session(&self, id: &str, url: &str, auto: bool) -> Result<()> {
         self.conn.execute("INSERT OR REPLACE INTO review_sessions (session_id, pr_url, auto) VALUES (?1, ?2, ?3)", params![id, url, auto])?;
         Ok(())
+    }
+
+    /// Marks the PR at `url` to be reviewed on its own whenever the user is
+    /// asked again, with `settings` (None unmarks it).
+    pub fn set_auto_review(&self, url: &str, settings: Option<&str>) -> Result<()> {
+        match settings {
+            Some(settings) => self.conn.execute("INSERT INTO auto_reviews (pr_url, settings, created_at) VALUES (?1, ?2, ?3) ON CONFLICT(pr_url) DO UPDATE SET settings = ?2", params![url, settings, now()])?,
+            None => self.conn.execute("DELETE FROM auto_reviews WHERE pr_url = ?1", [url])?,
+        };
+        Ok(())
+    }
+
+    pub fn auto_review(&self, url: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT settings FROM auto_reviews WHERE pr_url = ?1", [url], |r| r.get(0)).optional()?)
+    }
+
+    /// The PRs marked for auto review, oldest mark first.
+    pub fn auto_review_urls(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT pr_url FROM auto_reviews ORDER BY created_at, rowid")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Marks the repository (`owner/name`) so that each review asked of the
+    /// user in it starts on its own, with `settings` (None unmarks it).
+    pub fn set_auto_review_repo(&self, repo: &str, settings: Option<&str>) -> Result<()> {
+        match settings {
+            Some(settings) => self.conn.execute("INSERT INTO auto_review_repos (repo, settings, created_at) VALUES (?1, ?2, ?3) ON CONFLICT(repo) DO UPDATE SET settings = ?2", params![repo, settings, now()])?,
+            None => self.conn.execute("DELETE FROM auto_review_repos WHERE repo = ?1", [repo])?,
+        };
+        Ok(())
+    }
+
+    pub fn auto_review_repo(&self, repo: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT settings FROM auto_review_repos WHERE repo = ?1", [repo], |r| r.get(0)).optional()?)
+    }
+
+    /// The repositories marked for auto review, oldest mark first.
+    pub fn auto_review_repos(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT repo FROM auto_review_repos ORDER BY created_at, rowid")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// What the session asks (None clears it).

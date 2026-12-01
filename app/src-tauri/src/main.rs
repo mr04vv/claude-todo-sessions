@@ -969,7 +969,32 @@ enum ReviewRunner {
 /// herdr reports: `discover_sessions` knows it by its prompt).
 #[tauri::command(async)]
 fn start_review(state: State<AppState>, url: String, repo: String, title: String, agent: cts_core::Agent, auto: bool, runner: ReviewRunner, cwd: Option<String>, options: Option<StartOptions>) -> Result<Option<String>, String> {
-    let prompt = launch::review_prompt(&url, agent, auto);
+    run_review(&state, ReviewRequest { url, repo, title, agent, auto, runner, cwd, options }, false)
+}
+
+/// Everything `start_review` takes; a PR marked for auto review keeps it as
+/// JSON (`auto_reviews.settings`) to start the next review from.
+#[derive(Deserialize)]
+struct ReviewRequest {
+    url: String,
+    repo: String,
+    title: String,
+    agent: cts_core::Agent,
+    auto: bool,
+    runner: ReviewRunner,
+    cwd: Option<String>,
+    options: Option<StartOptions>,
+}
+
+/// Asked again for a review the user already did: the new commits are what to look at.
+const REREVIEW_NOTE: &str = "このPRは以前にもレビューしています。前回のレビュー以降に追加されたコミットと、前回の指摘が直っているかを中心に見てください。";
+
+fn run_review(state: &AppState, req: ReviewRequest, rereview: bool) -> Result<Option<String>, String> {
+    let ReviewRequest { url, repo, title, agent, auto, runner, cwd, options } = req;
+    let mut prompt = launch::review_prompt(&url, agent, auto, runner == ReviewRunner::Cloud);
+    if rereview {
+        prompt = format!("{prompt}\n\n{REREVIEW_NOTE}");
+    }
     let mut opts = options.unwrap_or_default();
     // A review runs in auto mode, whatever the repository's settings say
     // (on Cloud as a control request ahead of its prompt, cloud::apply_options).
@@ -993,8 +1018,41 @@ fn start_review(state: State<AppState>, url: String, repo: String, title: String
         db.set_session_title(id, &title).map_err(err)?;
         db.record_review_session(id, &url, auto).map_err(err)?;
     }
-    start_in_herdr(&state, &cwd, &label, &command, false, false)?;
+    start_in_herdr(state, &cwd, &label, &command, false, false)?;
     Ok(session)
+}
+
+/// Marks the PR to be reviewed on its own whenever the user is asked again,
+/// with `settings` (the `start_review` request as JSON); None unmarks it.
+#[tauri::command(async)]
+fn set_auto_review(state: State<AppState>, url: String, settings: Option<String>) -> Result<(), String> {
+    if let Some(settings) = &settings {
+        serde_json::from_str::<ReviewRequest>(settings).map_err(|e| format!("auto review settings: {e}"))?;
+    }
+    state.db.lock().map_err(err)?.set_auto_review(&url, settings.as_deref()).map_err(err)
+}
+
+/// The PRs marked for auto review.
+#[tauri::command(async)]
+fn auto_review_urls(state: State<AppState>) -> Result<Vec<String>, String> {
+    state.db.lock().map_err(err)?.auto_review_urls().map_err(err)
+}
+
+/// Marks the repository (`owner/name`) so each review asked of the user in it
+/// starts on its own, with `settings` (a `ReviewRequest` as JSON whose `url`
+/// and `title` are replaced by each PR's); None unmarks it.
+#[tauri::command(async)]
+fn set_auto_review_repo(state: State<AppState>, repo: String, settings: Option<String>) -> Result<(), String> {
+    if let Some(settings) = &settings {
+        serde_json::from_str::<ReviewRequest>(settings).map_err(|e| format!("auto review settings: {e}"))?;
+    }
+    state.db.lock().map_err(err)?.set_auto_review_repo(&repo, settings.as_deref()).map_err(err)
+}
+
+/// The repositories marked for auto review.
+#[tauri::command(async)]
+fn auto_review_repos(state: State<AppState>) -> Result<Vec<String>, String> {
+    state.db.lock().map_err(err)?.auto_review_repos().map_err(err)
 }
 
 /// Stops a review: a Cloud one is archived, a herdr one's workspace closed,
@@ -2851,12 +2909,35 @@ fn notify_review_requests(app: &AppHandle, db: &Db, seeded: &mut bool) -> Result
         let Some(id) = db.add_review_notice(&p.url, &title, quiet).map_err(err)? else { continue };
         if !quiet {
             let url = p.url;
+            if let Err(e) = start_auto_review(app, db, &p.repo, &url, &p.title) {
+                eprintln!("auto review {url}: {e}");
+            }
             post_banner(app, "レビュー依頼", title, Some(id), move |app| {
                 show_window(app);
                 app.emit(OPEN_URL_EVENT, OpenUrl { url }).map_err(err)
             });
         }
     }
+    Ok(())
+}
+
+/// The title of a review's session (the page's `REVIEW_TITLE_PREFIX`).
+const REVIEW_TITLE_PREFIX: &str = "レビュー: ";
+
+/// Starts the review of a PR asking the user for one, when the PR or its
+/// repository is marked for auto review (the PR's own settings first),
+/// unless one of its reviews is still going (the user has yet to answer it,
+/// or it has yet to put itself away).
+fn start_auto_review(app: &AppHandle, db: &Db, repo: &str, url: &str, title: &str) -> Result<(), String> {
+    let Some(settings) = db.auto_review(url).map_err(err)?.or(db.auto_review_repo(repo).map_err(err)?) else { return Ok(()) };
+    let going = db.unlinked_sessions().map_err(err)?.iter().any(|s| !s.hidden && review_pr(s).as_deref() == Some(url));
+    if going {
+        return Ok(());
+    }
+    let mut req: ReviewRequest = serde_json::from_str(&settings).map_err(|e| format!("auto review settings: {e}"))?;
+    req.url = url.into();
+    req.title = format!("{REVIEW_TITLE_PREFIX}{title}");
+    run_review(&app.state::<AppState>(), req, true)?;
     Ok(())
 }
 
@@ -3406,6 +3487,10 @@ fn main() {
             set_space,
             set_page_keys,
             start_review,
+            set_auto_review,
+            auto_review_urls,
+            set_auto_review_repo,
+            auto_review_repos,
             stop_review,
             terminal_quick,
             terminal_resume,

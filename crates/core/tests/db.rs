@@ -1729,3 +1729,31 @@ fn watched_herdr_workspaces_outlive_the_app() {
     assert_eq!(watched["implement"], cts_core::herdr::Watched::from([("w2".into(), true)]), "w1 closed, w2's agent seen");
     assert_eq!(watched["review"], cts_core::herdr::Watched::from([("w1".into(), false)]));
 }
+
+#[test]
+fn a_pr_marked_for_auto_review_keeps_its_settings_until_unmarked() {
+    let (_d, db) = open();
+    let (a, b) = ("https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2");
+    assert_eq!(db.auto_review(a).unwrap(), None);
+    db.set_auto_review(a, Some("{\"v\":1}")).unwrap();
+    db.set_auto_review(b, Some("{\"v\":2}")).unwrap();
+    db.set_auto_review(a, Some("{\"v\":3}")).unwrap();
+    assert_eq!(db.auto_review(a).unwrap().as_deref(), Some("{\"v\":3}"), "marking again replaces the settings");
+    assert_eq!(db.auto_review_urls().unwrap(), vec![a.to_string(), b.to_string()]);
+    db.set_auto_review(a, None).unwrap();
+    assert_eq!(db.auto_review(a).unwrap(), None);
+    assert_eq!(db.auto_review_urls().unwrap(), vec![b.to_string()]);
+}
+
+#[test]
+fn a_repo_marked_for_auto_review_keeps_its_settings_until_unmarked() {
+    let (_d, db) = open();
+    assert_eq!(db.auto_review_repo("o/r").unwrap(), None);
+    db.set_auto_review_repo("o/r", Some("{\"v\":1}")).unwrap();
+    db.set_auto_review_repo("o/s", Some("{\"v\":2}")).unwrap();
+    db.set_auto_review_repo("o/r", Some("{\"v\":3}")).unwrap();
+    assert_eq!(db.auto_review_repo("o/r").unwrap().as_deref(), Some("{\"v\":3}"));
+    assert_eq!(db.auto_review_repos().unwrap(), vec!["o/r".to_string(), "o/s".to_string()]);
+    db.set_auto_review_repo("o/r", None).unwrap();
+    assert_eq!(db.auto_review_repos().unwrap(), vec!["o/s".to_string()]);
+}

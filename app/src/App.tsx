@@ -4316,6 +4316,21 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
   const [codexModels, setCodexModels] = useState<{ id: string; label: string; efforts: string[] }[]>([]);
   useEffect(() => void api.codexModels().then(setCodexModels, () => {}), []);
   const picked = reviewOptions[prefs.agent];
+  // PRs whose review starts on its own when asked again. The settings kept follow the page's choices while the PR is picked.
+  const [autoUrls, setAutoUrls] = useState<Set<string>>(new Set());
+  useEffect(() => void api.autoReviewUrls().then((urls) => setAutoUrls(new Set(urls)), () => {}), []);
+  const autoSettings = (p: ReviewTarget) =>
+    JSON.stringify({ url: p.url, repo: p.repo, title: `${REVIEW_TITLE_PREFIX}${p.title}`, agent: prefs.agent, auto: prefs.auto, runner: prefs.runner, cwd: local.find((r) => r.key === p.repo)?.path ?? null, options: { model: picked.model || undefined, effort: picked.effort || undefined } });
+  const setAutoReview = (p: ReviewTarget, on: boolean) =>
+    run(async () => {
+      await api.setAutoReview(p.url, on ? autoSettings(p) : null);
+      setAutoUrls((prev) => {
+        const next = new Set(prev);
+        if (on) next.add(p.url);
+        else next.delete(p.url);
+        return next;
+      });
+    });
   const claudeModels = useModels();
   const modelChoices = prefs.agent === "codex" ? [{ id: "", label: "Codex の既定のモデル" }, ...codexModels] : claudeModels;
   const effortChoices = prefs.agent === "codex" ? ["", ...(codexModels.find((m) => m.id === picked.model)?.efforts ?? ["low", "medium", "high", "xhigh"])] : EFFORTS;
@@ -4357,6 +4372,27 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
     },
   );
   const pickedReview = shownReview.find((p) => rowId("review", p.url) === cursorId);
+  // Repositories whose every review request starts one on its own; their settings follow the page's choices too.
+  const [autoRepos, setAutoRepos] = useState<Set<string>>(new Set());
+  useEffect(() => void api.autoReviewRepos().then((repos) => setAutoRepos(new Set(repos)), () => {}), []);
+  const setAutoReviewRepo = (p: ReviewTarget, on: boolean) =>
+    run(async () => {
+      await api.setAutoReviewRepo(p.repo, on ? autoSettings(p) : null);
+      setAutoRepos((prev) => {
+        const next = new Set(prev);
+        if (on) next.add(p.repo);
+        else next.delete(p.repo);
+        return next;
+      });
+    });
+  const pickedRepoSettings = pickedReview && autoRepos.has(pickedReview.repo) ? autoSettings(pickedReview) : null;
+  useEffect(() => {
+    if (pickedReview && pickedRepoSettings) void api.setAutoReviewRepo(pickedReview.repo, pickedRepoSettings).catch(() => {});
+  }, [pickedRepoSettings]);
+  const pickedAutoSettings = pickedReview && autoUrls.has(pickedReview.url) ? autoSettings(pickedReview) : null;
+  useEffect(() => {
+    if (pickedReview && pickedAutoSettings) void api.setAutoReview(pickedReview.url, pickedAutoSettings).catch(() => {});
+  }, [pickedAutoSettings]);
   const pickedMine = shownMine.find((p) => rowId("mine", p.url) === cursorId);
   const pickedPr = pickedReview ?? pickedMine;
   const standing = pickedReview && reviewStanding(pickedReview, sessions, submitted, now);
@@ -4489,6 +4525,14 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
               ))}
             </select>
           </div>
+          <label className="toggle" title="この PR にまた依頼が来たとき（レビューを出したあと、再度依頼されたとき）、上の設定で自動的にレビューを始めます。アプリが起動している間だけ動きます">
+            <input type="checkbox" checked={autoUrls.has(p.url)} onChange={(ev) => setAutoReview(p, ev.target.checked)} />
+            この PR は再レビュー依頼が来たら自動でレビューする
+          </label>
+          <label className="toggle" title="このリポジトリで自分にレビュー依頼が来た PR は、新規でも再依頼でも、上の設定で自動的にレビューを始めます。アプリが起動している間だけ動きます">
+            <input type="checkbox" checked={autoRepos.has(p.repo)} onChange={(ev) => setAutoReviewRepo(p, ev.target.checked)} />
+            {p.repo} への依頼は全部自動でレビューする
+          </label>
         </section>
         <section className="pr-block">
           <h3>説明</h3>

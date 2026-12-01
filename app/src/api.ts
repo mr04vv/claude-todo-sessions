@@ -541,6 +541,14 @@ export const api = {
   /// Reviews a PR in a session of its own, started behind; its id (none for Codex's, which picks its own).
   startReview: (r: { url: string; repo: string; title: string; agent: Agent; auto: boolean; runner: ReviewRunner; cwd?: string; options?: StartOptions }) =>
     invoke<string | null>("start_review", { ...r, cwd: r.cwd ?? null, options: r.options ?? null }),
+  /// Marks a PR to be reviewed on its own whenever the user is asked again, with `settings` (the startReview request as JSON); null unmarks it.
+  setAutoReview: (url: string, settings: string | null) => invoke<void>("set_auto_review", { url, settings }),
+  /// The PRs marked for auto review.
+  autoReviewUrls: () => invoke<string[]>("auto_review_urls"),
+  /// Marks a repository (owner/name) so each review asked of the user in it starts on its own; settings as for setAutoReview, null unmarks it.
+  setAutoReviewRepo: (repo: string, settings: string | null) => invoke<void>("set_auto_review_repo", { repo, settings }),
+  /// The repositories marked for auto review.
+  autoReviewRepos: () => invoke<string[]>("auto_review_repos"),
   /// Stops a review: archived on Cloud, its herdr workspace closed, off the lists.
   stopReview: (sessionId: string) => invoke<void>("stop_review", { sessionId }),
   /// Takes a session off the lists (a Local one, which cannot be archived from here).

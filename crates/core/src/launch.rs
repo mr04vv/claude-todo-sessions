@@ -151,14 +151,16 @@ pub fn fix_prompt(pr_url: &str, ci: Option<&[String]>, changes: bool) -> String 
 /// known by it again (`review_of_prompt`).
 pub const AUTO_SUBMIT: &str = "レビューが終わったら、確認せずに GitHub に提出してください。ブロッカー（マージ前に直すべき問題）があれば Request changes、なければ Approve で、ブロッカーでない指摘はコメントとして添えてください。";
 const REVIEW_SUBMIT_HOW: &str = "指摘はインラインコメントと本文にまとめて提出してください（gh pr review、使えなければ GitHub のツール）。";
+/// On Cloud `gh pr review` is not what works, so the review goes in through the REST API.
+const REVIEW_SUBMIT_HOW_CLOUD: &str = "指摘はインラインコメントと本文にまとめて、`gh pr review` ではなく `gh api` で提出してください。`gh api repos/<owner>/<repo>/pulls/<番号>/reviews --method POST --input <JSONファイル>` に、`event`（APPROVE・REQUEST_CHANGES・COMMENT）、`body`、`comments`（各要素は `path`・`line`・`side`・`body`）を入れた JSON を渡します。";
 const CLAUDE_REVIEW: &str = "/review ";
 const CODEX_REVIEW: (&str, &str) = ("PR ", " をレビューしてください。");
 
 /// First prompt of a review of the PR at `url`. Claude runs its /review
 /// skill (which answers in English unless asked otherwise); Codex, without
-/// one, reads the PR with gh. With `auto` it submits on its own, else it asks
-/// how to submit first.
-pub fn review_prompt(url: &str, agent: crate::Agent, auto: bool) -> String {
+/// one, reads the PR with gh. On `cloud` it submits through `gh api`. With
+/// `auto` it submits on its own, else it asks how to submit first.
+pub fn review_prompt(url: &str, agent: crate::Agent, auto: bool, cloud: bool) -> String {
     let codex = agent == crate::Agent::Codex;
     let head = if codex {
         format!("{}{url}{}gh pr view と gh pr diff で説明と差分を読み、必要ならリポジトリのコードも読みます。レビューは日本語で行い、指摘や結果もすべて日本語で書いてください。", CODEX_REVIEW.0, CODEX_REVIEW.1)
@@ -173,7 +175,7 @@ pub fn review_prompt(url: &str, agent: crate::Agent, auto: bool) -> String {
             if codex { "" } else { " AskUserQuestion で" }
         )
     };
-    [head, submit, REVIEW_SUBMIT_HOW.to_string()].join("\n\n")
+    [head, submit, (if cloud { REVIEW_SUBMIT_HOW_CLOUD } else { REVIEW_SUBMIT_HOW }).to_string()].join("\n\n")
 }
 
 /// The PR a review's first prompt is for, and whether it submits on its own.
@@ -612,24 +614,33 @@ mod review_tests {
 
     #[test]
     fn claude_reviews_with_its_skill_and_asks_before_submitting() {
-        let p = review_prompt(PR, Agent::Claude, false);
+        let p = review_prompt(PR, Agent::Claude, false, false);
         assert!(p.starts_with(&format!("/review {PR}")), "{p}");
         assert!(p.contains("日本語") && p.contains("AskUserQuestion") && p.contains("私が選ぶまでは提出しないでください"), "{p}");
     }
 
     #[test]
     fn codex_reads_the_pr_with_gh_and_may_submit_on_its_own() {
-        let p = review_prompt(PR, Agent::Codex, true);
+        let p = review_prompt(PR, Agent::Codex, true, false);
         assert!(p.starts_with(&format!("PR {PR} をレビューしてください")), "{p}");
         assert!(p.contains("gh pr diff") && p.contains(AUTO_SUBMIT), "{p}");
         assert!(!p.contains("AskUserQuestion"), "{p}");
     }
 
     #[test]
+    fn a_cloud_review_submits_through_gh_api_not_gh_pr_review() {
+        let p = review_prompt(PR, Agent::Claude, true, true);
+        assert!(p.contains("gh api") && p.contains("/pulls/") && p.contains("/reviews"), "{p}");
+        assert!(p.contains("`gh pr review` ではなく"), "it says which not to use: {p}");
+        assert!(!p.contains(REVIEW_SUBMIT_HOW), "{p}");
+        assert!(review_prompt(PR, Agent::Claude, true, false).contains(REVIEW_SUBMIT_HOW), "elsewhere it is still gh pr review");
+    }
+
+    #[test]
     fn a_review_is_known_again_from_its_prompt() {
         for agent in [Agent::Claude, Agent::Codex] {
-            for auto in [false, true] {
-                assert_eq!(review_of_prompt(&review_prompt(PR, agent, auto)), Some((PR.to_string(), auto)), "{agent:?} {auto}");
+            for (auto, cloud) in [(false, false), (true, false), (false, true), (true, true)] {
+                assert_eq!(review_of_prompt(&review_prompt(PR, agent, auto, cloud)), Some((PR.to_string(), auto)), "{agent:?} {auto} {cloud}");
             }
         }
         assert_eq!(review_of_prompt("/review"), None);
