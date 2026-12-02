@@ -144,7 +144,6 @@ pub fn last_words<'a>(entries: impl IntoIterator<Item = &'a Value>) -> Option<St
 /// The line before a Cloud review's result, which the app submits to GitHub.
 pub const REVIEW_MARKER: &str = "REVIEW_JSON";
 const JSON_FENCE: &str = "```json";
-const FENCE: &str = "```";
 /// What GitHub takes as a review's `event`.
 const REVIEW_EVENTS: [&str; 3] = ["APPROVE", "REQUEST_CHANGES", "COMMENT"];
 
@@ -192,7 +191,8 @@ pub fn review_draft<'a>(entries: impl IntoIterator<Item = &'a Value>) -> Option<
         .last()?;
     let after = &text[text.rfind(REVIEW_MARKER)? + REVIEW_MARKER.len()..];
     let block = &after[after.find(JSON_FENCE)? + JSON_FENCE.len()..];
-    let draft: ReviewDraft = serde_json::from_str(block[..block.find(FENCE)?].trim()).ok()?;
+    // The body may hold code fences of its own, so read one JSON value rather than up to the next fence.
+    let draft: ReviewDraft = serde_json::Deserializer::from_str(block.trim_start()).into_iter().next()?.ok()?;
     REVIEW_EVENTS.contains(&draft.event.as_str()).then_some(draft)
 }
 
@@ -384,6 +384,13 @@ mod tests {
                 {"path": "b.rs", "line": 9, "side": "LEFT", "body": "そこ"},
             ]})
         );
+    }
+
+    #[test]
+    fn a_code_fence_inside_the_body_does_not_end_the_json_block() {
+        let text = "REVIEW_JSON\n```json\n{\"event\": \"COMMENT\", \"body\": \"エラー:\\n```\\nTS2305\\n```\\n以上\", \"comments\": []}\n```\n補足";
+        let d = review_draft(&[said(text)]).unwrap();
+        assert_eq!(d.body, "エラー:\n```\nTS2305\n```\n以上");
     }
 
     #[test]
