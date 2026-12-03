@@ -54,6 +54,7 @@ export type Action =
   | "reviewAgent"
   | "reviewSubmit"
   | "reviewRunner"
+  | "reviewLater"
   | "prFilter"
   | "showTodo"
   | "workFix"
@@ -172,10 +173,11 @@ export const ACTIONS: { group: string; items: [Action, string][] }[] = [
   {
     group: "PR の画面（J K で選ぶ、Enter でレビューを始める・元のセッションに直させる、o で作業で開く）",
     items: [
-      ["prFilter", "すべて・レビュー依頼・Renovate・自分の PR を切り替える"],
+      ["prFilter", "すべて・レビュー依頼・Renovate・あとで・自分の PR を切り替える"],
       ["reviewAgent", "レビューのエージェントを切り替える（Claude / Codex）"],
       ["reviewSubmit", "レビューの提出を切り替える（提出前に確認する / 自動で提出する）"],
       ["reviewRunner", "レビューが動く場所を切り替える（Cloud / herdr）"],
+      ["reviewLater", "レビュー依頼を「あとで」に移す・戻す（一覧とあなた待ちから外れる）"],
     ],
   },
   {
@@ -271,6 +273,7 @@ const KEYS: Record<Action, string> = {
   reviewAgent: "a",
   reviewSubmit: "s",
   reviewRunner: "r",
+  reviewLater: "l",
   prFilter: "f",
   showTodo: "t",
   workFix: "f",

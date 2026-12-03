@@ -4255,7 +4255,7 @@ const DRAFT_EVENT: Record<string, string> = { APPROVE: "Approve", REQUEST_CHANGE
 const RENOVATE_AUTHOR = /^(app\/)?renovate(\[bot\])?$/;
 const isRenovate = (p: { author: string }) => RENOVATE_AUTHOR.test(p.author);
 
-const PR_FILTERS = ["all", "review", "renovate", "mine"] as const;
+const PR_FILTERS = ["all", "review", "renovate", "later", "mine"] as const;
 type PrFilter = (typeof PR_FILTERS)[number];
 
 /// Where a review asked of the user stands, by its session (`session`, to open).
@@ -4353,16 +4353,40 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
   const effortChoices = prefs.agent === "codex" ? ["", ...(codexModels.find((m) => m.id === picked.model)?.efforts ?? ["low", "medium", "high", "xhigh"])] : EFFORTS;
   const byRepo = (p: { repo: string }) => repoFilter === null || p.repo === repoFilter;
   const review = (prs?.review ?? []).filter(byRepo);
-  const humanReview = review.filter((p) => !isRenovate(p));
-  const renovateReview = review.filter(isRenovate);
+  const laterReview = review.filter((p) => skipped.has(p.url));
+  const humanReview = review.filter((p) => !skipped.has(p.url) && !isRenovate(p));
+  const renovateReview = review.filter((p) => !skipped.has(p.url) && isRenovate(p));
   const mine = (prs?.mine ?? []).filter(byRepo);
   const todoOf = (url: string) => todos.find((t) => t.pr_url === url);
   // PRs whose review session is being started, so their button shows it.
   const { startReview, starting } = useReviewStarter(local, run);
   const now = Date.now() / 1000;
   const rowId = (kind: string, url: string) => `${kind}:${url}`;
-  const shownReview = filter === "all" ? [...humanReview, ...renovateReview] : filter === "review" ? humanReview : filter === "renovate" ? renovateReview : [];
+  const shownReview = filter === "all" ? [...humanReview, ...renovateReview] : filter === "review" ? humanReview : filter === "renovate" ? renovateReview : filter === "later" ? laterReview : [];
   const shownMine = filter === "all" || filter === "mine" ? mine : [];
+  const reviewRow = (p: Pr) => {
+    const st = reviewStanding(p, sessions, submitted, now, draftByUrl);
+    const id = rowId("review", p.url);
+    return (
+      <li key={p.url} data-row={id} className={`row pr-row${id === cursorId ? " selected" : ""}`} onClick={() => setCursor(id)}>
+        <span className={`state ${st.cls}`}>
+          <i />
+          {starting.has(p.url) ? "始めています…" : st.word}
+        </span>
+        <span className="pr-main">
+          <span className="ellipsis">{p.title}</span>
+          <span className="pr-meta">
+            <span className="mono">
+              {repoName(p.repo)}#{p.number}
+            </span>
+            <span>
+              {p.author} から · {isoAgo(p.updated_at)}
+            </span>
+          </span>
+        </span>
+      </li>
+    );
+  };
   const startable = (p: Pr) => !starting.has(p.url) && reviewStanding(p, sessions, submitted, now, draftByUrl).word === "未着手";
   // ↑↓ or j k pick a PR (shown on the right), Enter is the detail's primary
   // button (start reviewing a request, have an own PR fixed); the other keys
@@ -4385,6 +4409,7 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
       if (!pickedReview) return false;
       if (matches(e, "reviewAgent")) setPrefs({ agent: prefs.agent === "claude" ? "codex" : "claude" });
       else if (matches(e, "reviewSubmit")) setPrefs({ auto: !prefs.auto });
+      else if (matches(e, "reviewLater")) onToggleSkipped(pickedReview.url);
       else if (matches(e, "reviewRunner") && prefs.agent !== "codex") setPrefs({ runner: prefs.runner === "cloud" ? "herdr" : "cloud" });
       else return false;
       return true;
@@ -4574,10 +4599,10 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
           </div>
           <button
             className="small"
-            title="あなた待ちとレビュー件数の表示から外します（この一覧には残ります）。レビューを出す・依頼が取り下げられると、元に戻ります"
+            title="一覧とあなた待ちから外し、「あとで」のタブに移します。レビューを出す・依頼が取り下げられると、記録は消えます"
             onClick={() => onToggleSkipped(p.url)}
           >
-            {skipped.has(p.url) ? "あなた待ちに戻す" : "あとで見る（あなた待ちから外す）"}
+            {skipped.has(p.url) ? "一覧に戻す" : "あとで見る"} <span className="kbd">{keyLabel(keyOf("reviewLater"))}</span>
           </button>
           <label className="toggle" title="チェックした時点で依頼が来ていれば、すぐ始めます。その後は、また依頼が来る（レビューを出したあと再度依頼される）たびに、上の設定で自動的にレビューを始めます。アプリが起動している間だけ動きます">
             <input type="checkbox" checked={autoUrls.has(p.url)} onChange={(ev) => setAutoReview(p, ev.target.checked)} />
@@ -4684,6 +4709,9 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
           <button className={filter === "renovate" ? "on" : ""} aria-pressed={filter === "renovate"} onClick={() => setFilter("renovate")}>
             Renovate {renovateReview.length}
           </button>
+          <button className={filter === "later" ? "on" : ""} aria-pressed={filter === "later"} onClick={() => setFilter("later")}>
+            あとで {laterReview.length}
+          </button>
           <button className={filter === "mine" ? "on" : ""} aria-pressed={filter === "mine"} onClick={() => setFilter("mine")}>
             自分の PR {mine.length}
           </button>
@@ -4706,29 +4734,7 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
               </div>
               {prs && humanReview.length === 0 && <p className="muted pad">ありません。</p>}
               <ul className="rows">
-                {humanReview.map((p) => {
-                  const st = reviewStanding(p, sessions, submitted, now, draftByUrl);
-                  const id = rowId("review", p.url);
-                  return (
-                    <li key={p.url} data-row={id} className={`row pr-row${id === cursorId ? " selected" : ""}`} onClick={() => setCursor(id)}>
-                      <span className={`state ${st.cls}`}>
-                        <i />
-                        {starting.has(p.url) ? "始めています…" : st.word}
-                      </span>
-                      <span className="pr-main">
-                        <span className="ellipsis">{p.title}</span>
-                        <span className="pr-meta">
-                          <span className="mono">
-                            {repoName(p.repo)}#{p.number}
-                          </span>
-                          <span>
-                            {p.author} から · {isoAgo(p.updated_at)}
-                          </span>
-                        </span>
-                      </span>
-                    </li>
-                  );
-                })}
+                {humanReview.map(reviewRow)}
               </ul>
             </section>
           )}
@@ -4740,29 +4746,19 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
               </div>
               {prs && renovateReview.length === 0 && <p className="muted pad">ありません。</p>}
               <ul className="rows">
-                {renovateReview.map((p) => {
-                  const st = reviewStanding(p, sessions, submitted, now, draftByUrl);
-                  const id = rowId("review", p.url);
-                  return (
-                    <li key={p.url} data-row={id} className={`row pr-row${id === cursorId ? " selected" : ""}`} onClick={() => setCursor(id)}>
-                      <span className={`state ${st.cls}`}>
-                        <i />
-                        {starting.has(p.url) ? "始めています…" : st.word}
-                      </span>
-                      <span className="pr-main">
-                        <span className="ellipsis">{p.title}</span>
-                        <span className="pr-meta">
-                          <span className="mono">
-                            {repoName(p.repo)}#{p.number}
-                          </span>
-                          <span>
-                            {p.author} から · {isoAgo(p.updated_at)}
-                          </span>
-                        </span>
-                      </span>
-                    </li>
-                  );
-                })}
+                {renovateReview.map(reviewRow)}
+              </ul>
+            </section>
+          )}
+          {filter === "later" && (
+            <section>
+              <div className="section-head">
+                <b>あとで見る</b>
+                <span className="muted">{laterReview.length}</span>
+              </div>
+              {prs && laterReview.length === 0 && <p className="muted pad">ありません。</p>}
+              <ul className="rows">
+                {laterReview.map(reviewRow)}
               </ul>
             </section>
           )}
