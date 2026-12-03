@@ -111,6 +111,11 @@ test("a review asked of you waits until a review session takes it", () => {
   assert.deepEqual(waitingOnYou({ todos: [], inbox: [running], reviews: [pr(61)], now: NOW }), []);
 });
 
+test("a review request the user set aside does not wait on them", () => {
+  const asked = waitingOnYou({ todos: [], inbox: [], reviews: [pr(61), pr(62)], skipped: new Set([pr(61).url]), now: NOW });
+  assert.deepEqual(keys(asked), ["pr:https://github.com/o/web/pull/62"]);
+});
+
 test("a review that stopped without submitting waits on you once it settles", () => {
   const stopped = (ago: number, patch: Partial<Session> = {}) => session("r", { state: "idle", state_at: NOW - ago, review_url: pr(61).url, ...patch });
   assert.ok(!isFailedReview(stopped(REVIEW_SETTLE_SECS - 1), NOW), "the review may still be going in");

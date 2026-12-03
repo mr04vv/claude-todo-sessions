@@ -86,7 +86,8 @@ const LINE: Record<WaitReason, (i: WaitItem) => string> = {
   review_failed: () => "レビューが提出されずに止まりました",
 };
 
-export function waitingOnYou({ todos, inbox, reviews, now }: { todos: Todo[]; inbox: Session[]; reviews: ReviewAsk[]; now: number }): WaitItem[] {
+/// `skipped`: the review requests (by URL) the user set aside; they do not wait.
+export function waitingOnYou({ todos, inbox, reviews, skipped = new Set(), now }: { todos: Todo[]; inbox: Session[]; reviews: ReviewAsk[]; skipped?: ReadonlySet<string>; now: number }): WaitItem[] {
   const items = new Map<string, WaitItem>();
   const add = (key: string, reason: WaitReason, item: Omit<WaitItem, "key" | "reasons" | "line">) => {
     const known = items.get(key);
@@ -130,7 +131,7 @@ export function waitingOnYou({ todos, inbox, reviews, now }: { todos: Todo[]; in
     if (isFailedReview(s, now)) add(s.session_id, "review_failed", { session: s, at: s.state_at });
   }
   for (const r of reviews) {
-    if (reviewSessions.some((s) => s.review_url === r.url && !s.hidden)) continue;
+    if (skipped.has(r.url) || reviewSessions.some((s) => s.review_url === r.url && !s.hidden)) continue;
     add(`pr:${r.url}`, "review", { review: r, at: 0 });
   }
   return [...items.values()].map((i) => ({ ...i, line: LINE[i.reasons[0]](i) })).sort((a, b) => b.at - a.at);

@@ -416,6 +416,9 @@ export function remember(key: string, value: string) {
   }
 }
 
+/// The review requests set aside (by PR URL): out of あなた待ち, still in the PR list.
+const SKIPPED_REVIEWS_KEY = "skippedReviews";
+
 const PANEL_W_KEY = "panelWidth";
 const PANEL_DEFAULT_W = 440;
 const DOCK_MIN_W = 360;
@@ -4280,7 +4283,10 @@ const REVIEW_CLS: Partial<Record<Review["state"], string>> = { requested: "gh-pr
 /// A PR's own page in the PR page's right (ids are letters and digits only).
 const prTabId = (url: string) => `gh${url.replace(/^https:\/\/github\.com\//, "").replace(/[^A-Za-z0-9]/g, "")}`;
 
-function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, covered, run, report, onRefresh, onOpenTodo }: {
+function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, covered, run, report, onRefresh, onOpenTodo, skipped, onToggleSkipped }: {
+  /// The review requests set aside (by URL), and a way to set one aside or take it back.
+  skipped: ReadonlySet<string>;
+  onToggleSkipped: (url: string) => void;
   prs: PrLists | null;
   /// While the PRs are being taken again, so ↻ turns.
   prsLoading: boolean;
@@ -4566,6 +4572,13 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
               ))}
             </select>
           </div>
+          <button
+            className="small"
+            title="あなた待ちとレビュー件数の表示から外します（この一覧には残ります）。レビューを出す・依頼が取り下げられると、元に戻ります"
+            onClick={() => onToggleSkipped(p.url)}
+          >
+            {skipped.has(p.url) ? "あなた待ちに戻す" : "あとで見る（あなた待ちから外す）"}
+          </button>
           <label className="toggle" title="チェックした時点で依頼が来ていれば、すぐ始めます。その後は、また依頼が来る（レビューを出したあと再度依頼される）たびに、上の設定で自動的にレビューを始めます。アプリが起動している間だけ動きます">
             <input type="checkbox" checked={autoUrls.has(p.url)} onChange={(ev) => setAutoReview(p, ev.target.checked)} />
             この PR は再レビュー依頼が来たら自動でレビューする
@@ -8184,7 +8197,21 @@ export default function App() {
     for (const t of gone) (t.term ? closeTerminal(t.id) : api.browserClose(t.id).catch(report));
     setTabs((prev) => prev.filter((t) => !gone.includes(t)));
   }, [board]); // eslint-disable-line react-hooks/exhaustive-deps
-  const waiting = waitingOnYou({ todos: allTodos, inbox: board?.inbox ?? [], reviews: prs?.review ?? [], now: Date.now() / 1000 });
+  const [skippedReviews, setSkippedReviews] = useState<Set<string>>(() => new Set(loadJson<string[]>(SKIPPED_REVIEWS_KEY, [])));
+  // A request that left the list (reviewed, or withdrawn) is forgotten, so its next request waits again.
+  useEffect(() => {
+    if (!prs) return;
+    const asked = new Set(prs.review.map((p) => p.url));
+    setSkippedReviews((prev) => (prev.size === 0 || [...prev].every((u) => asked.has(u)) ? prev : new Set([...prev].filter((u) => asked.has(u)))));
+  }, [prs]);
+  useEffect(() => remember(SKIPPED_REVIEWS_KEY, JSON.stringify([...skippedReviews])), [skippedReviews]);
+  const toggleSkippedReview = (url: string) =>
+    setSkippedReviews((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(url)) next.add(url);
+      return next;
+    });
+  const waiting = waitingOnYou({ todos: allTodos, inbox: board?.inbox ?? [], reviews: prs?.review ?? [], skipped: skippedReviews, now: Date.now() / 1000 });
   waitingKeys.current = waiting.map((w) => w.key);
   /// あなた待ち: 作業, whose list has it at the top.
   const showWaiting = () => goSpace("work");
@@ -8803,6 +8830,8 @@ export default function App() {
                     report={report}
                     onRefresh={loadPrs}
                     onOpenTodo={goTodo}
+                    skipped={skippedReviews}
+                    onToggleSkipped={toggleSkippedReview}
                   />
                 )}
                 {panel === "todo" && selectedTodo && (
