@@ -4573,7 +4573,7 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
             </div>
             <span className="muted">提出 {kbd("reviewSubmit")}</span>
             <div className="segmented" role="group" aria-label="レビューの提出">
-              <button className={!prefs.auto ? "on" : ""} aria-pressed={!prefs.auto} title="指摘がまとまると、Request changes・Comment・Approve のどれで出すかを聞いてきます（あなた待ちに入ります）" onClick={() => setPrefs({ auto: false })}>
+              <button className={!prefs.auto ? "on" : ""} aria-pressed={!prefs.auto} title="指摘がまとまると、Request changes か Approve のどちらで出すかを聞いてきます（あなた待ちに入ります）" onClick={() => setPrefs({ auto: false })}>
                 提出前に確認する
               </button>
               <button className={prefs.auto ? "on" : ""} aria-pressed={prefs.auto} title="確かめずに提出し、提出したら片付けます" onClick={() => setPrefs({ auto: true })}>

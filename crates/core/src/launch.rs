@@ -153,7 +153,7 @@ pub const AUTO_SUBMIT: &str = "レビューが終わったら、確認せずに 
 const REVIEW_SUBMIT_HOW: &str = "指摘はインラインコメントと本文にまとめて提出してください（gh pr review、使えなければ GitHub のツール）。";
 /// A Cloud session does not submit (its permissions refuse the write); it
 /// hands the review back as JSON and the app submits it from the Mac.
-const REVIEW_HAND_BACK: &str = "GitHub への提出はあなたはしないでください（gh pr review も gh api も使わず、提出しないでください）。レビューが終わったら、最後のメッセージに、REVIEW_JSON とだけ書いた行に続けて、次の形の JSON を ```json のコードブロックで出力してください。`event` はブロッカー（マージ前に直すべき問題）があれば REQUEST_CHANGES、なければ COMMENT か APPROVE。`comments` の各要素は `path`、`line`（新しいコードの行番号）、`side`（RIGHT か LEFT。省略すると RIGHT）、`body` で、差分に載っていない行にはコメントを付けず `body` にまとめてください。\n\nREVIEW_JSON\n```json\n{\"event\": \"COMMENT\", \"body\": \"全体への所見\", \"comments\": [{\"path\": \"src/a.rs\", \"line\": 12, \"body\": \"この行への指摘\"}]}\n```";
+const REVIEW_HAND_BACK: &str = "GitHub への提出はあなたはしないでください（gh pr review も gh api も使わず、提出しないでください）。レビューが終わったら、最後のメッセージに、REVIEW_JSON とだけ書いた行に続けて、次の形の JSON を ```json のコードブロックで出力してください。`event` はブロッカー（マージ前に直すべき問題）があれば REQUEST_CHANGES、なければ APPROVE の二択。ブロッカーでない指摘は、APPROVE の `body` や `comments` に添えてください。`comments` の各要素は `path`、`line`（新しいコードの行番号）、`side`（RIGHT か LEFT。省略すると RIGHT）、`body` で、差分に載っていない行にはコメントを付けず `body` にまとめてください。\n\nREVIEW_JSON\n```json\n{\"event\": \"APPROVE\", \"body\": \"全体への所見\", \"comments\": [{\"path\": \"src/a.rs\", \"line\": 12, \"body\": \"この行への指摘\"}]}\n```";
 /// Said of a Cloud review the app submits without asking (what
 /// `review_of_prompt` finds `auto` by, as it does AUTO_SUBMIT).
 const CLOUD_AUTO_NOTE: &str = "この結果は、確認なしでそのまま GitHub に提出されます。";
@@ -180,7 +180,7 @@ pub fn review_prompt(url: &str, agent: crate::Agent, auto: bool, cloud: bool) ->
         AUTO_SUBMIT.to_string()
     } else {
         format!(
-            "レビューが終わったら、GitHub への提出方法を{}私に聞いてください。ブロッカー（マージ前に直すべき問題）があれば Request changes を、なければ Comment か Approve を選択肢に出し、おすすめを先頭にしてください。私が選ぶまでは提出しないでください。",
+            "レビューが終わったら、GitHub への提出方法を{}私に聞いてください。ブロッカー（マージ前に直すべき問題）があれば Request changes、なければ Approve の二択にしてください。私が選ぶまでは提出しないでください。",
             if codex { "" } else { " AskUserQuestion で" }
         )
     };
@@ -643,6 +643,16 @@ mod review_tests {
         assert!(p.contains("提出しないでください"), "{p}");
         assert!(!p.contains("AskUserQuestion") && !p.contains(REVIEW_SUBMIT_HOW), "{p}");
         assert!(review_prompt(PR, Agent::Claude, true, false).contains(REVIEW_SUBMIT_HOW), "elsewhere it is still gh pr review");
+    }
+
+    #[test]
+    fn a_review_is_either_approved_or_sent_back_never_a_plain_comment() {
+        for (auto, cloud) in [(false, false), (true, false), (false, true), (true, true)] {
+            for agent in [Agent::Claude, Agent::Codex] {
+                let p = review_prompt(PR, agent, auto, cloud);
+                assert!(!p.contains("COMMENT") && !p.contains("Comment"), "{agent:?} {auto} {cloud}: {p}");
+            }
+        }
     }
 
     #[test]
