@@ -8218,7 +8218,7 @@ export default function App() {
       if (!next.delete(url)) next.add(url);
       return next;
     });
-  const waiting = waitingOnYou({ todos: allTodos, inbox: board?.inbox ?? [], reviews: prs?.review ?? [], skipped: skippedReviews, now: Date.now() / 1000 });
+  const waiting = waitingOnYou({ todos: allTodos, inbox: board?.inbox ?? [], reviews: (prs?.review ?? []).filter((p) => !isRenovate(p)), skipped: skippedReviews, now: Date.now() / 1000 });
   waitingKeys.current = waiting.map((w) => w.key);
   /// あなた待ち: 作業, whose list has it at the top.
   const showWaiting = () => goSpace("work");
