@@ -686,6 +686,8 @@ CREATE TABLE IF NOT EXISTS auto_review_repos (
     settings TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+-- On/off switches the user sets; a name present is on.
+CREATE TABLE IF NOT EXISTS flags (name TEXT PRIMARY KEY);
 -- The review a Cloud session handed back (see transcript::review_draft);
 -- kept once submitted so the session's last message is not taken twice.
 CREATE TABLE IF NOT EXISTS review_drafts (
@@ -2007,6 +2009,19 @@ impl Db {
         let mut stmt = self.conn.prepare("SELECT session_id, pr_url, payload FROM review_drafts WHERE submitted_at IS NULL ORDER BY rowid")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn flag(&self, name: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS (SELECT 1 FROM flags WHERE name = ?1)", [name], |r| r.get(0))?)
+    }
+
+    pub fn set_flag(&self, name: &str, on: bool) -> Result<()> {
+        if on {
+            self.conn.execute("INSERT OR IGNORE INTO flags (name) VALUES (?1)", [name])?;
+        } else {
+            self.conn.execute("DELETE FROM flags WHERE name = ?1", [name])?;
+        }
+        Ok(())
     }
 
     pub fn mark_review_draft_submitted(&self, session_id: &str) -> Result<()> {

@@ -1759,6 +1759,18 @@ fn a_repo_marked_for_auto_review_keeps_its_settings_until_unmarked() {
 }
 
 #[test]
+fn a_flag_is_off_until_it_is_set() {
+    let (_d, db) = open();
+    assert!(!db.flag("renovate_auto_approve").unwrap());
+    db.set_flag("renovate_auto_approve", true).unwrap();
+    db.set_flag("renovate_auto_approve", true).unwrap();
+    assert!(db.flag("renovate_auto_approve").unwrap());
+    assert!(!db.flag("other").unwrap());
+    db.set_flag("renovate_auto_approve", false).unwrap();
+    assert!(!db.flag("renovate_auto_approve").unwrap());
+}
+
+#[test]
 fn a_review_draft_waits_until_it_is_submitted_and_is_never_collected_twice() {
     let (_d, db) = open();
     let pr = "https://github.com/o/r/pull/1";

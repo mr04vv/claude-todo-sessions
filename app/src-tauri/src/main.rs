@@ -15,7 +15,7 @@ mod x_video;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -1047,6 +1047,63 @@ fn start_asking_reviews(app: &AppHandle, which: impl Fn(&PrView) -> bool) -> Res
         }
     }
     Ok(())
+}
+
+/// The flag that has Renovate's review requests approved once their checks pass.
+const RENOVATE_APPROVE_FLAG: &str = "renovate_auto_approve";
+/// How often the Renovate requests' checks are looked at (a `gh pr view` each).
+const RENOVATE_APPROVE_INTERVAL_SECS: i64 = 300;
+const RENOVATE_AUTHORS: [&str; 4] = ["renovate", "app/renovate", "renovate[bot]", "app/renovate[bot]"];
+const RENOVATE_APPROVE_BODY: &str = "CI が通っていて、メジャーアップデートを含まないため、自動でアプルーブしました（Shosai）。";
+const RENOVATE_VIEW_FIELDS: &str = "body,isDraft,headRefOid,statusCheckRollup,reviews";
+
+#[tauri::command(async)]
+fn renovate_auto_approve(state: State<AppState>) -> Result<bool, String> {
+    state.db.lock().map_err(err)?.flag(RENOVATE_APPROVE_FLAG).map_err(err)
+}
+
+#[tauri::command(async)]
+fn set_renovate_auto_approve(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.db.lock().map_err(err)?.set_flag(RENOVATE_APPROVE_FLAG, on).map_err(err)
+}
+
+/// Approves the Renovate PRs asking for the user's review whose checks all
+/// passed and that jump no major version, when the flag is on. Looked at
+/// every RENOVATE_APPROVE_INTERVAL_SECS, as each is a `gh pr view`.
+fn approve_renovate_prs(app: &AppHandle, db: &Db, prs: &[PrView]) {
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    if !db.flag(RENOVATE_APPROVE_FLAG).unwrap_or(false) {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    if now - LAST.load(Ordering::Relaxed) < RENOVATE_APPROVE_INTERVAL_SECS {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let Some(me) = github_login() else { return };
+    for p in prs.iter().filter(|p| RENOVATE_AUTHORS.contains(&p.author.as_str())) {
+        let view = match gh(&["pr", "view", &p.url, "--json", RENOVATE_VIEW_FIELDS]).and_then(|j| serde_json::from_str::<serde_json::Value>(&j).map_err(|e| format!("gh output: {e}"))) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{e}");
+                continue;
+            }
+        };
+        if cts_core::github::renovate_verdict(&view, &me) != cts_core::github::RenovateVerdict::Approve {
+            continue;
+        }
+        let payload = serde_json::json!({"event": "APPROVE", "body": RENOVATE_APPROVE_BODY}).to_string();
+        match post_review(&p.url, &payload) {
+            Ok(()) => {
+                let (url, label) = (p.url.clone(), format!("{}#{} {}", p.repo, p.number, p.title));
+                post_banner(app, "Renovate を自動アプルーブ", label, None, move |app| {
+                    show_window(app);
+                    app.emit(OPEN_URL_EVENT, OpenUrl { url }).map_err(err)
+                });
+            }
+            Err(e) => eprintln!("{e}"),
+        }
+    }
 }
 
 /// The PRs marked for auto review.
@@ -3002,6 +3059,7 @@ fn notify_review_requests(app: &AppHandle, db: &Db, seeded: &mut bool) -> Result
     let quiet = !*seeded && !db.has_review_notices().map_err(err)?;
     *seeded = true;
     db.end_review_notices(&prs.iter().map(|p| p.url.clone()).collect::<Vec<_>>()).map_err(err)?;
+    approve_renovate_prs(app, db, &prs);
     for p in prs {
         let title = format!("{}#{} {}", p.repo, p.number, p.title);
         let Some(id) = db.add_review_notice(&p.url, &title, quiet).map_err(err)? else { continue };
@@ -3588,6 +3646,8 @@ fn main() {
             start_review,
             set_auto_review,
             auto_review_urls,
+            renovate_auto_approve,
+            set_renovate_auto_approve,
             review_drafts,
             submit_review_draft,
             set_auto_review_repo,

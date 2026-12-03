@@ -553,6 +553,8 @@ export const api = {
   /// Marks a PR to be reviewed on its own whenever the user is asked again, with `settings` (the startReview request as JSON); null unmarks it.
   setAutoReview: (url: string, settings: string | null, startNow = false) => invoke<void>("set_auto_review", { url, settings, startNow }),
   /// The PRs marked for auto review.
+  renovateAutoApprove: () => invoke<boolean>("renovate_auto_approve"),
+  setRenovateAutoApprove: (on: boolean) => invoke<void>("set_renovate_auto_approve", { on }),
   autoReviewUrls: () => invoke<string[]>("auto_review_urls"),
   /// Marks a repository (owner/name) so each review asked of the user in it starts on its own; settings as for setAutoReview, null unmarks it.
   setAutoReviewRepo: (repo: string, settings: string | null, startNow = false) => invoke<void>("set_auto_review_repo", { repo, settings, startNow }),

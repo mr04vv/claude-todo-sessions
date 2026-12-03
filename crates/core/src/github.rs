@@ -193,9 +193,146 @@ pub fn review_outcome(view: &Value, me: &str, since: &str) -> Option<ReviewOutco
     (view["state"] != "OPEN").then_some(ReviewOutcome::PrClosed)
 }
 
+/// What to do with a Renovate PR asking for the user's review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenovateVerdict {
+    /// Checks all passed and no dependency jumps a major version.
+    Approve,
+    /// A dependency jumps a major version: the user's to review.
+    Major,
+    /// The version changes could not be read (a digest, a table cut short): the user's to review.
+    Unknown,
+    /// Checks are still running, or none has started.
+    Pending,
+    /// Names of the checks that failed.
+    Failed(Vec<String>),
+    /// A draft, or one the user already reviewed at this head.
+    Skip,
+}
+
+const TRUNCATED_BODY: &str = "truncated";
+const CHANGE_ARROW: &str = " → ";
+const FAILED_CONCLUSIONS: [&str; 5] = ["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"];
+const PASSED_CONCLUSIONS: [&str; 3] = ["SUCCESS", "SKIPPED", "NEUTRAL"];
+
+/// The major version of `1.2.3`, `v3` or `v3.1`; None for anything else (a digest).
+fn major_of(version: &str) -> Option<u64> {
+    let v = version.strip_prefix('v').unwrap_or(version);
+    let lead: String = v.chars().take_while(char::is_ascii_digit).collect();
+    let rest = &v[lead.len()..];
+    (!lead.is_empty() && (rest.is_empty() || rest.starts_with('.'))).then(|| lead.parse().ok()).flatten()
+}
+
+/// Whether the PR body's tables (Renovate writes `` `a` → `b` `` per
+/// package) show a major jump: Some(true), a jump of none: Some(false), or
+/// None when no change could be read.
+fn jumps_major(body: &str) -> Option<bool> {
+    if body.contains(TRUNCATED_BODY) {
+        return None;
+    }
+    let mut any = false;
+    for line in body.lines().filter(|l| l.starts_with('|')) {
+        let parts: Vec<&str> = line.split('`').collect();
+        for i in 1..parts.len().saturating_sub(1) {
+            if parts[i] != CHANGE_ARROW {
+                continue;
+            }
+            let (Some(from), Some(to)) = (major_of(parts[i - 1]), major_of(parts[i + 1])) else { return None };
+            if from != to {
+                return Some(true);
+            }
+            any = true;
+        }
+    }
+    any.then_some(false)
+}
+
+/// Decides a Renovate PR from `gh pr view --json body,isDraft,headRefOid,statusCheckRollup,reviews`.
+pub fn renovate_verdict(view: &Value, me: &str) -> RenovateVerdict {
+    let head = view["headRefOid"].as_str().unwrap_or_default();
+    let reviewed = view["reviews"].as_array().into_iter().flatten().any(|r| r["author"]["login"] == me && r["commit"]["oid"] == head);
+    if view["isDraft"] == true || reviewed {
+        return RenovateVerdict::Skip;
+    }
+    match jumps_major(view["body"].as_str().unwrap_or_default()) {
+        Some(true) => return RenovateVerdict::Major,
+        None => return RenovateVerdict::Unknown,
+        Some(false) => {}
+    }
+    let checks = view["statusCheckRollup"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let failed: Vec<String> = checks
+        .iter()
+        .filter(|c| FAILED_CONCLUSIONS.contains(&c["conclusion"].as_str().unwrap_or_default()) || matches!(c["state"].as_str(), Some("FAILURE" | "ERROR")))
+        .map(|c| c["name"].as_str().or(c["context"].as_str()).unwrap_or_default().to_string())
+        .collect();
+    if !failed.is_empty() {
+        return RenovateVerdict::Failed(failed);
+    }
+    let passed = |c: &Value| PASSED_CONCLUSIONS.contains(&c["conclusion"].as_str().unwrap_or_default()) || c["state"] == "SUCCESS";
+    if checks.is_empty() || !checks.iter().all(passed) {
+        return RenovateVerdict::Pending;
+    }
+    RenovateVerdict::Approve
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    fn renovate_view(change: &str, checks: serde_json::Value) -> serde_json::Value {
+        let body = format!("This PR contains the following updates:\n\n| Package | Change |\n|---|---|\n| [pkg](https://x) | [{change}](https://d) |\n");
+        serde_json::json!({"body": body, "isDraft": false, "headRefOid": "abc", "statusCheckRollup": checks, "reviews": []})
+    }
+    fn passing() -> serde_json::Value {
+        serde_json::json!([{"name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"name": "optional", "status": "COMPLETED", "conclusion": "SKIPPED"}, {"context": "legacy", "state": "SUCCESS"}])
+    }
+
+    #[test]
+    fn a_renovate_pr_whose_checks_all_passed_and_is_not_a_major_update_is_approved() {
+        assert_eq!(renovate_verdict(&renovate_view("`6.13.0` → `6.14.0`", passing()), "me"), RenovateVerdict::Approve);
+        assert_eq!(renovate_verdict(&renovate_view("`v3` → `v3.1.0`", passing()), "me"), RenovateVerdict::Approve);
+    }
+
+    #[test]
+    fn a_major_update_is_left_to_the_user_whatever_the_checks_say() {
+        assert_eq!(renovate_verdict(&renovate_view("`6.13.0` → `7.1.0`", passing()), "me"), RenovateVerdict::Major);
+        assert_eq!(renovate_verdict(&renovate_view("`v3` → `v4`", passing()), "me"), RenovateVerdict::Major);
+        let mixed = serde_json::json!({"body": "| a | [`1.0.0` → `1.1.0`](u) |\n| b | [`2.0.0` → `3.0.0`](u) |\n", "isDraft": false, "headRefOid": "abc", "statusCheckRollup": passing(), "reviews": []});
+        assert_eq!(renovate_verdict(&mixed, "me"), RenovateVerdict::Major, "one major in a group is enough");
+    }
+
+    #[test]
+    fn what_cannot_be_read_as_a_version_change_is_not_approved() {
+        assert_eq!(renovate_verdict(&renovate_view("`1a2b3c4` → `5d6e7f8`", passing()), "me"), RenovateVerdict::Unknown, "a digest");
+        let no_table = serde_json::json!({"body": "hello", "isDraft": false, "headRefOid": "abc", "statusCheckRollup": passing(), "reviews": []});
+        assert_eq!(renovate_verdict(&no_table, "me"), RenovateVerdict::Unknown);
+        let cut = serde_json::json!({"body": "> This PR body was truncated due to platform limits.\n| a | [`1.0.0` → `1.1.0`](u) |\n", "isDraft": false, "headRefOid": "abc", "statusCheckRollup": passing(), "reviews": []});
+        assert_eq!(renovate_verdict(&cut, "me"), RenovateVerdict::Unknown, "a table that may be cut short");
+    }
+
+    #[test]
+    fn the_checks_decide_between_waiting_and_failing() {
+        let minor = "`1.0.0` → `1.1.0`";
+        let running = serde_json::json!([{"name": "build", "status": "IN_PROGRESS", "conclusion": ""}, {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}]);
+        assert_eq!(renovate_verdict(&renovate_view(minor, running), "me"), RenovateVerdict::Pending);
+        let failed = serde_json::json!([{"name": "build", "status": "COMPLETED", "conclusion": "FAILURE"}, {"context": "ci/old", "state": "ERROR"}, {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}]);
+        assert_eq!(renovate_verdict(&renovate_view(minor, failed), "me"), RenovateVerdict::Failed(vec!["build".into(), "ci/old".into()]));
+        assert_eq!(renovate_verdict(&renovate_view(minor, serde_json::json!([])), "me"), RenovateVerdict::Pending, "no check has started yet");
+    }
+
+    #[test]
+    fn a_draft_or_a_head_the_user_already_reviewed_is_not_approved_again() {
+        let minor = "`1.0.0` → `1.1.0`";
+        let mut draft = renovate_view(minor, passing());
+        draft["isDraft"] = true.into();
+        assert_eq!(renovate_verdict(&draft, "me"), RenovateVerdict::Skip);
+        let mut seen = renovate_view(minor, passing());
+        seen["reviews"] = serde_json::json!([{"author": {"login": "me"}, "state": "CHANGES_REQUESTED", "commit": {"oid": "abc"}}]);
+        assert_eq!(renovate_verdict(&seen, "me"), RenovateVerdict::Skip);
+        seen["reviews"] = serde_json::json!([{"author": {"login": "me"}, "state": "APPROVED", "commit": {"oid": "older"}}, {"author": {"login": "you"}, "state": "APPROVED", "commit": {"oid": "abc"}}]);
+        assert_eq!(renovate_verdict(&seen, "me"), RenovateVerdict::Approve, "an older head, or someone else's review, does not count");
+    }
 
     #[test]
     fn a_pr_url_gives_its_repository_and_number() {

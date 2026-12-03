@@ -4426,6 +4426,13 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
   }, []);
   const draftByUrl = new Map(drafts.map((d) => [d.url, d]));
   // Repositories whose every review request starts one on its own; their settings follow the page's choices too.
+  const [approveRenovate, setApproveRenovate] = useState(false);
+  useEffect(() => void api.renovateAutoApprove().then(setApproveRenovate, () => {}), []);
+  const toggleApproveRenovate = (on: boolean) =>
+    run(async () => {
+      await api.setRenovateAutoApprove(on);
+      setApproveRenovate(on);
+    });
   const [autoRepos, setAutoRepos] = useState<Set<string>>(new Set());
   useEffect(() => void api.autoReviewRepos().then((repos) => setAutoRepos(new Set(repos)), () => {}), []);
   const setAutoReviewRepo = (p: ReviewTarget, on: boolean) =>
@@ -4744,6 +4751,10 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
                 <b>Renovate</b>
                 <span className="muted">{renovateReview.length}</span>
               </div>
+              <label className="toggle pad" title="チェックすると、アプリが起動している間、5 分おきに Renovate の依頼を調べ、CI がすべて通っていて、メジャーアップデートを含まない PR を自動でアプルーブします。バージョンが読み取れないもの（ダイジェストなど）や、ドラフト、すでにレビューした PR は対象外です">
+                <input type="checkbox" checked={approveRenovate} onChange={(ev) => toggleApproveRenovate(ev.target.checked)} />
+                CI が通っていたら自動でアプルーブする（メジャーアップデートを除く）
+              </label>
               {prs && renovateReview.length === 0 && <p className="muted pad">ありません。</p>}
               <ul className="rows">
                 {renovateReview.map(reviewRow)}
