@@ -544,19 +544,19 @@ mod tests {
 
     #[test]
     fn every_artifact_and_doc_a_session_made_is_found_once() {
-        let doc = json!([{"type": "text", "text": "{\"frame\":{\"artifactUrl\":\"https://claude.ai/code/artifact/e1e71452-f7a7\"}}"}]);
+        let doc = json!([{"type": "text", "text": "{\"frame\":{\"artifactUrl\":\"https://claude.ai/code/artifact/00000000-aaaa\"}}"}]);
         let entries: Vec<Value> = [
             vec![json!({"type": "user", "message": {"content": "see https://claude.ai/artifact/abc123 in the docs"}})],
-            tool("t1", "Artifact", json!("Published /tmp/work/比較表.html at https://claude.ai/artifact/1UnAnmsD3RX7 (Version 1)\n\nLive subscription")).to_vec(),
+            tool("t1", "Artifact", json!("Published /tmp/work/比較表.html at https://claude.ai/artifact/AbCdEf123456 (Version 1)\n\nLive subscription")).to_vec(),
             tool("t2", "mcp__claude_ai_Claude_Docs__batch", doc).to_vec(),
-            tool("t3", "Artifact", json!("Published /tmp/work/比較表.html at https://claude.ai/artifact/1UnAnmsD3RX7 (Version 2)")).to_vec(),
+            tool("t3", "Artifact", json!("Published /tmp/work/比較表.html at https://claude.ai/artifact/AbCdEf123456 (Version 2)")).to_vec(),
         ]
         .concat();
         assert_eq!(
             artifacts(&entries),
             vec![
-                Found { url: "https://claude.ai/artifact/1UnAnmsD3RX7".into(), title: Some("比較表".into()), kind: crate::ArtifactKind::Artifact },
-                Found { url: "https://claude.ai/code/artifact/e1e71452-f7a7".into(), title: None, kind: crate::ArtifactKind::Doc },
+                Found { url: "https://claude.ai/artifact/AbCdEf123456".into(), title: Some("比較表".into()), kind: crate::ArtifactKind::Artifact },
+                Found { url: "https://claude.ai/code/artifact/00000000-aaaa".into(), title: None, kind: crate::ArtifactKind::Doc },
             ],
             "a link merely mentioned is not one, and a new version is the same one"
         );
@@ -566,15 +566,15 @@ mod tests {
     #[test]
     fn an_artifact_made_from_a_type_is_found_too() {
         let entries: Vec<Value> = [
-            tool("t1", "Artifact", json!("Created a new Artifact at https://claude.ai/artifact/RPPwKWPE6T (version 1791448708-1c76) from the Artifact type https://claude.ai/artifact/QKN21svewx (release 1).")),
-            tool("t2", "Artifact", json!("Updated the Artifact at https://claude.ai/artifact/RPPwKWPE6T (Version 2, version id 1) with /tmp/a.json")),
+            tool("t1", "Artifact", json!("Created a new Artifact at https://claude.ai/artifact/Zz9Yy8Xx7W (version 1791448708-1c76) from the Artifact type https://claude.ai/artifact/QKN21svewx (release 1).")),
+            tool("t2", "Artifact", json!("Updated the Artifact at https://claude.ai/artifact/Zz9Yy8Xx7W (Version 2, version id 1) with /tmp/a.json")),
             tool("t3", "Artifact", json!("Updated the Artifact at https://claude.ai/artifact/Older9 (Version 5, version id 1) with /tmp/b.json")),
         ]
         .concat();
         assert_eq!(
             artifacts(&entries),
             vec![
-                Found { url: "https://claude.ai/artifact/RPPwKWPE6T".into(), title: None, kind: crate::ArtifactKind::Artifact },
+                Found { url: "https://claude.ai/artifact/Zz9Yy8Xx7W".into(), title: None, kind: crate::ArtifactKind::Artifact },
                 Found { url: "https://claude.ai/artifact/Older9".into(), title: None, kind: crate::ArtifactKind::Artifact },
             ],
             "the type it is made from is not one of them"
