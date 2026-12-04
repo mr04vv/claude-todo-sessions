@@ -177,23 +177,53 @@ impl ReviewDraft {
     }
 }
 
-/// The review a session handed back: the JSON block after `REVIEW_MARKER` in
-/// its last message, when it is complete and its event is one GitHub takes.
-/// Entries oldest first.
-pub fn review_draft<'a>(entries: impl IntoIterator<Item = &'a Value>) -> Option<ReviewDraft> {
-    let text = entries
+/// The text of the last assistant message among `entries` (oldest first).
+fn last_assistant_text<'a>(entries: impl IntoIterator<Item = &'a Value>) -> Option<String> {
+    entries
         .into_iter()
         .filter(|e| e["type"] == "assistant")
         .filter_map(|e| {
             let texts: Vec<&str> = e["message"]["content"].as_array()?.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
             (!texts.is_empty()).then(|| texts.join("\n"))
         })
-        .last()?;
-    let after = &text[text.rfind(REVIEW_MARKER)? + REVIEW_MARKER.len()..];
+        .last()
+}
+
+/// The JSON block after the last `marker` line in `text`.
+fn json_after<T: serde::de::DeserializeOwned>(text: &str, marker: &str) -> Option<T> {
+    let after = &text[text.rfind(marker)? + marker.len()..];
     let block = &after[after.find(JSON_FENCE)? + JSON_FENCE.len()..];
-    // The body may hold code fences of its own, so read one JSON value rather than up to the next fence.
-    let draft: ReviewDraft = serde_json::Deserializer::from_str(block.trim_start()).into_iter().next()?.ok()?;
+    // A string in the block may hold code fences of its own, so read one JSON value rather than up to the next fence.
+    serde_json::Deserializer::from_str(block.trim_start()).into_iter().next()?.ok()
+}
+
+/// The review a session handed back: the JSON block after `REVIEW_MARKER` in
+/// its last message, when it is complete and its event is one GitHub takes.
+/// Entries oldest first.
+pub fn review_draft<'a>(entries: impl IntoIterator<Item = &'a Value>) -> Option<ReviewDraft> {
+    let draft: ReviewDraft = json_after(&last_assistant_text(entries)?, REVIEW_MARKER)?;
     REVIEW_EVENTS.contains(&draft.event.as_str()).then_some(draft)
+}
+
+pub const DIAGNOSIS_MARKER: &str = "DIAGNOSIS_JSON";
+const DIAGNOSIS_ACTIONS: [&str; 3] = ["rebase", "fix", "human"];
+
+/// What a session found wrong with a Renovate PR's CI.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Diagnosis {
+    /// `rebase` (Renovate's own rebase mends it), `fix` (the code needs a change) or `human`.
+    pub action: String,
+    pub reason: String,
+    /// For `fix`: what to change.
+    #[serde(default)]
+    pub fix: String,
+}
+
+/// The diagnosis a session handed back: the JSON block after
+/// `DIAGNOSIS_MARKER` in its last message, with an action it knows.
+pub fn diagnosis<'a>(entries: impl IntoIterator<Item = &'a Value>) -> Option<Diagnosis> {
+    let d: Diagnosis = json_after(&last_assistant_text(entries)?, DIAGNOSIS_MARKER)?;
+    DIAGNOSIS_ACTIONS.contains(&d.action.as_str()).then_some(d)
 }
 
 const ARTIFACT_PAGES: [&str; 2] = ["https://claude.ai/artifact/", "https://claude.ai/code/artifact/"];
@@ -391,6 +421,16 @@ mod tests {
         let text = "REVIEW_JSON\n```json\n{\"event\": \"COMMENT\", \"body\": \"エラー:\\n```\\nTS2305\\n```\\n以上\", \"comments\": []}\n```\n補足";
         let d = review_draft(&[said(text)]).unwrap();
         assert_eq!(d.body, "エラー:\n```\nTS2305\n```\n以上");
+    }
+
+    #[test]
+    fn a_diagnosis_is_read_from_the_last_message_and_needs_a_known_action() {
+        let text = "調べました。\nDIAGNOSIS_JSON\n```json\n{\"action\": \"fix\", \"reason\": \"型が変わった\", \"fix\": \"a.ts の型を直す\"}\n```";
+        assert_eq!(diagnosis(&[said(text)]), Some(Diagnosis { action: "fix".into(), reason: "型が変わった".into(), fix: "a.ts の型を直す".into() }));
+        let rebase = "DIAGNOSIS_JSON\n```json\n{\"action\": \"rebase\", \"reason\": \"base で直った\"}\n```";
+        assert_eq!(diagnosis(&[said(rebase)]).map(|d| (d.action, d.fix)), Some(("rebase".into(), String::new())));
+        assert_eq!(diagnosis(&[said("DIAGNOSIS_JSON\n```json\n{\"action\": \"merge\", \"reason\": \"\"}\n```")]), None);
+        assert_eq!(diagnosis(&[said("まだ調べています")]), None);
     }
 
     #[test]

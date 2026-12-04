@@ -53,9 +53,8 @@ const MENU_CLOSE_TAB: &str = "close-tab";
 const GH_ISSUE_LIMIT: &str = "100";
 /// How often linked issues are checked for open/closed.
 const ISSUE_SYNC_INTERVAL: Duration = Duration::from_secs(60);
-/// Folders (under $HOME) whose direct children are checkouts, besides the ghq root.
-// ponytail: fixed list; make it a setting if more roots are needed.
-const EXTRA_REPO_ROOTS: &[&str] = &["Works/Atrae"];
+/// The setting naming folders (under $HOME, a line each) whose direct children are checkouts, besides the ghq root.
+const REPO_ROOTS_SETTING: &str = "repo_roots";
 /// Folder (under $HOME) a quick claude without one starts in: Claude Code
 /// never keeps its trust of $HOME itself, so it would ask at every start there.
 const QUICK_DIR: &str = "src";
@@ -1049,13 +1048,24 @@ fn start_asking_reviews(app: &AppHandle, which: impl Fn(&PrView) -> bool) -> Res
     Ok(())
 }
 
-/// The flag that has Renovate's review requests approved once their checks pass.
+/// The flag that has the app tend Renovate's PRs: approve them once their
+/// checks pass, look into the ones that fail, and tell the user what stalls.
 const RENOVATE_APPROVE_FLAG: &str = "renovate_auto_approve";
-/// How often the Renovate requests' checks are looked at (a `gh pr view` each).
+/// How often the PRs are looked at (a `gh pr list` per repository).
 const RENOVATE_APPROVE_INTERVAL_SECS: i64 = 300;
 const RENOVATE_AUTHORS: [&str; 4] = ["renovate", "app/renovate", "renovate[bot]", "app/renovate[bot]"];
 const RENOVATE_APPROVE_BODY: &str = "CI が通っていて、メジャーアップデートを含まないため、自動でアプルーブしました（Shosai）。";
-const RENOVATE_VIEW_FIELDS: &str = "body,isDraft,headRefOid,statusCheckRollup,reviews";
+const RENOVATE_VIEW_FIELDS: &str = "number,url,title,body,isDraft,headRefOid,statusCheckRollup,reviews,createdAt";
+/// The setting naming the repositories (`owner/name`, a line each) whose Renovate PRs are seen through to the merge, whoever they ask to review.
+const RENOVATE_REPOS_SETTING: &str = "renovate_repos";
+const RENOVATE_LIST_LIMIT: &str = "50";
+/// Renovate rebases a PR when it carries this label (its `rebaseLabel`, by default).
+const RENOVATE_REBASE_LABEL: &str = "rebase";
+const RENOVATE_DIAGNOSIS_TITLE: &str = "Renovate 診断: ";
+/// Diagnoses running at once, so many red PRs do not start as many sessions.
+const RENOVATE_DIAGNOSES_AT_ONCE: usize = 3;
+/// A diagnosis that has not answered by then is given up on.
+const RENOVATE_DIAGNOSIS_WAIT_SECS: i64 = 3600;
 
 #[tauri::command(async)]
 fn renovate_auto_approve(state: State<AppState>) -> Result<bool, String> {
@@ -1067,43 +1077,195 @@ fn set_renovate_auto_approve(state: State<AppState>, on: bool) -> Result<(), Str
     state.db.lock().map_err(err)?.set_flag(RENOVATE_APPROVE_FLAG, on).map_err(err)
 }
 
-/// Approves the Renovate PRs asking for the user's review whose checks all
-/// passed and that jump no major version, when the flag is on. Looked at
-/// every RENOVATE_APPROVE_INTERVAL_SECS, as each is a `gh pr view`.
-fn approve_renovate_prs(app: &AppHandle, db: &Db, prs: &[PrView]) {
+#[tauri::command(async)]
+fn renovate_repos(state: State<AppState>) -> Result<Vec<String>, String> {
+    state.db.lock().map_err(err)?.setting_lines(RENOVATE_REPOS_SETTING).map_err(err)
+}
+
+#[tauri::command(async)]
+fn set_renovate_repos(state: State<AppState>, repos: Vec<String>) -> Result<(), String> {
+    state.db.lock().map_err(err)?.set_setting_lines(RENOVATE_REPOS_SETTING, &repos).map_err(err)
+}
+
+/// The Renovate PRs only the user can move on, and why.
+#[tauri::command(async)]
+fn renovate_stuck(state: State<AppState>) -> Result<Vec<cts_core::RenovatePr>, String> {
+    state.db.lock().map_err(err)?.renovate_stuck().map_err(err)
+}
+
+/// The open Renovate PRs (as `gh pr view` shows them) of the RENOVATE_REPOS_SETTING repositories, and
+/// of the others that ask the user for a review; false when a repository
+/// could not be listed (so what is missing is not taken for merged).
+fn renovate_views(db: &Db, prs: &[PrView]) -> (Vec<serde_json::Value>, bool) {
+    let Ok(repos) = db.setting_lines(RENOVATE_REPOS_SETTING) else { return (Vec::new(), false) };
+    let parse = |json: Result<String, String>| json.and_then(|j| serde_json::from_str::<serde_json::Value>(&j).map_err(|e| format!("gh output: {e}")));
+    let mut views = Vec::new();
+    let mut complete = true;
+    for repo in &repos {
+        let listed = parse(gh(&["pr", "list", "--repo", repo, "--author", "app/renovate", "--state", "open", "--limit", RENOVATE_LIST_LIMIT, "--json", RENOVATE_VIEW_FIELDS]));
+        match listed {
+            Ok(serde_json::Value::Array(list)) => views.extend(list),
+            Ok(_) => complete = false,
+            Err(e) => {
+                eprintln!("{e}");
+                complete = false;
+            }
+        }
+    }
+    for p in prs.iter().filter(|p| RENOVATE_AUTHORS.contains(&p.author.as_str()) && !repos.contains(&p.repo)) {
+        match parse(gh(&["pr", "view", &p.url, "--json", RENOVATE_VIEW_FIELDS])) {
+            Ok(v) => views.push(v),
+            Err(e) => {
+                eprintln!("{e}");
+                complete = false;
+            }
+        }
+    }
+    (views, complete)
+}
+
+/// Sees each Renovate PR a step on, when the flag is on: approves the green
+/// ones that jump no major version (again after each new commit, as a push
+/// drops an approval), has a session look into the red ones, and marks the
+/// ones only the user can move on (`cts_core::github::renovate_step`).
+/// Looked at every RENOVATE_APPROVE_INTERVAL_SECS.
+fn tend_renovate_prs(app: &AppHandle, db: &Db, prs: &[PrView]) {
     static LAST: AtomicI64 = AtomicI64::new(0);
     if !db.flag(RENOVATE_APPROVE_FLAG).unwrap_or(false) {
         return;
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let now = cts_core::now();
     if now - LAST.load(Ordering::Relaxed) < RENOVATE_APPROVE_INTERVAL_SECS {
         return;
     }
     LAST.store(now, Ordering::Relaxed);
     let Some(me) = github_login() else { return };
-    for p in prs.iter().filter(|p| RENOVATE_AUTHORS.contains(&p.author.as_str())) {
-        let view = match gh(&["pr", "view", &p.url, "--json", RENOVATE_VIEW_FIELDS]).and_then(|j| serde_json::from_str::<serde_json::Value>(&j).map_err(|e| format!("gh output: {e}"))) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("{e}");
-                continue;
+    let mut stuck = collect_renovate_diagnoses(db);
+    let (views, complete) = renovate_views(db, prs);
+    for v in &views {
+        let (Some(url), Some(head)) = (v["url"].as_str(), v["headRefOid"].as_str()) else { continue };
+        let Some((repo, number)) = cts_core::github::pr_ref(url) else { continue };
+        let title = v["title"].as_str().unwrap_or_default();
+        let age = now - v["createdAt"].as_str().and_then(launch::iso_to_epoch).unwrap_or(now);
+        let record = db.renovate_pr(url).ok().flatten().map(|r| cts_core::github::RenovateRecord { state: r.state, head: r.head });
+        let verdict = cts_core::github::renovate_verdict(v, &me);
+        let label = format!("{repo}#{number} {title}");
+        match cts_core::github::renovate_step(&verdict, record.as_ref(), head, age) {
+            cts_core::github::RenovateStep::Wait => {}
+            cts_core::github::RenovateStep::Approve => {
+                let payload = serde_json::json!({"event": "APPROVE", "body": RENOVATE_APPROVE_BODY}).to_string();
+                match post_review(url, &payload) {
+                    Ok(()) => {
+                        let _ = db.forget_renovate_pr(url).map_err(|e| eprintln!("{e}"));
+                        let url = url.to_string();
+                        post_banner(app, "Renovate を自動アプルーブ", label, None, move |app| open_pr_page(app, url));
+                    }
+                    Err(e) => eprintln!("{e}"),
+                }
             }
-        };
-        if cts_core::github::renovate_verdict(&view, &me) != cts_core::github::RenovateVerdict::Approve {
-            continue;
-        }
-        let payload = serde_json::json!({"event": "APPROVE", "body": RENOVATE_APPROVE_BODY}).to_string();
-        match post_review(&p.url, &payload) {
-            Ok(()) => {
-                let (url, label) = (p.url.clone(), format!("{}#{} {}", p.repo, p.number, p.title));
-                post_banner(app, "Renovate を自動アプルーブ", label, None, move |app| {
-                    show_window(app);
-                    app.emit(OPEN_URL_EVENT, OpenUrl { url }).map_err(err)
-                });
+            cts_core::github::RenovateStep::Diagnose(failed) => {
+                let running = db.renovate_prs().map(|rs| rs.iter().filter(|r| r.state == "diagnosing").count()).unwrap_or(usize::MAX);
+                if running >= RENOVATE_DIAGNOSES_AT_ONCE {
+                    continue;
+                }
+                if let Err(e) = start_renovate_diagnosis(db, &repo, url, title, head, &failed) {
+                    eprintln!("renovate diagnosis {url}: {e}");
+                }
             }
-            Err(e) => eprintln!("{e}"),
+            cts_core::github::RenovateStep::Stuck(reason) => stuck.extend(mark_renovate_stuck(db, url, title, head, &reason)),
         }
     }
+    if complete {
+        let open: Vec<String> = views.iter().filter_map(|v| v["url"].as_str().map(Into::into)).collect();
+        let _ = db.keep_renovate_prs(&open).map_err(|e| eprintln!("{e}"));
+    }
+    notify_renovate_stuck(app, stuck);
+}
+
+fn open_pr_page(app: &AppHandle, url: String) -> Result<(), String> {
+    show_window(app);
+    app.emit(OPEN_URL_EVENT, OpenUrl { url }).map_err(err)
+}
+
+/// Marks the PR as the user's; Some(url, line) the first time, for the notice.
+fn mark_renovate_stuck(db: &Db, url: &str, title: &str, head: &str, reason: &str) -> Option<(String, String)> {
+    match db.set_renovate_pr(url, title, "stuck", reason, head, None) {
+        Ok(true) => {
+            let (repo, number) = cts_core::github::pr_ref(url)?;
+            Some((url.to_string(), format!("{repo}#{number} {reason}")))
+        }
+        Ok(false) => None,
+        Err(e) => {
+            eprintln!("{e}");
+            None
+        }
+    }
+}
+
+/// One notice for the PRs that just became the user's (a lot may at once, at the first look).
+fn notify_renovate_stuck(app: &AppHandle, news: Vec<(String, String)>) {
+    match news.len() {
+        0 => {}
+        1 => {
+            let (url, label) = news.into_iter().next().expect("one");
+            post_banner(app, "Renovate が止まっています", label, None, move |app| open_pr_page(app, url));
+        }
+        n => post_banner(app, "Renovate が止まっています", format!("{n} 件の PR があなたの確認を待っています"), None, |app| {
+            show_window(app);
+            Ok(())
+        }),
+    }
+}
+
+/// Starts the Cloud session that finds why the PR's checks fail.
+fn start_renovate_diagnosis(db: &Db, repo: &str, url: &str, title: &str, head: &str, failed: &[String]) -> Result<(), String> {
+    let prompt = launch::renovate_diagnosis_prompt(url, failed);
+    let opts = StartOptions { permission_mode: Some(launch::PermissionMode::Auto), ..Default::default() };
+    let id = cts_core::cloud::create_review_session(db, repo, &format!("{RENOVATE_DIAGNOSIS_TITLE}{title}"), &prompt, &opts)?;
+    db.set_renovate_pr(url, title, "diagnosing", "", head, Some(&id)).map_err(err)?;
+    Ok(())
+}
+
+/// Acts on what each finished diagnosis found: a `rebase` is asked of Renovate
+/// (its label); a `fix` and a `human` are the user's, with the reason and the
+/// proposed fix. One that never answered is given up on.
+fn collect_renovate_diagnoses(db: &Db) -> Vec<(String, String)> {
+    let now = cts_core::now();
+    let mut stuck = Vec::new();
+    for r in db.renovate_prs().unwrap_or_default().into_iter().filter(|r| r.state == "diagnosing") {
+        let Some(id) = r.session_id.as_deref() else { continue };
+        let Ok(Some(session)) = db.get_session(id) else { continue };
+        if !matches!(session.state, SessionState::Idle | SessionState::Ended) {
+            continue;
+        }
+        let found = cts_core::cloud::recent_entries(id).ok().and_then(|entries| cts_core::transcript::diagnosis(&entries));
+        let Some(d) = found else {
+            if session.state == SessionState::Ended || now - r.since > RENOVATE_DIAGNOSIS_WAIT_SECS {
+                stuck.extend(mark_renovate_stuck(db, &r.url, &r.title, &r.head, "CI が失敗していますが、診断の結果が返りませんでした"));
+                let _ = put_review_away(db, id).map_err(|e| eprintln!("{e}"));
+            }
+            continue;
+        };
+        if d.action == "rebase" {
+            match ask_renovate_rebase(&r.url) {
+                Ok(()) => {
+                    let _ = db.set_renovate_pr(&r.url, &r.title, "rebased", &d.reason, &r.head, None).map_err(|e| eprintln!("{e}"));
+                }
+                Err(e) => stuck.extend(mark_renovate_stuck(db, &r.url, &r.title, &r.head, &format!("rebase を頼めませんでした: {e}"))),
+            }
+        } else {
+            let fix = if d.fix.is_empty() { String::new() } else { format!(" 修正案: {}", d.fix) };
+            stuck.extend(mark_renovate_stuck(db, &r.url, &r.title, &r.head, &format!("{}{fix}", d.reason)));
+        }
+        let _ = put_review_away(db, id).map_err(|e| eprintln!("{e}"));
+    }
+    stuck
+}
+
+/// Labels the PR so Renovate rebases it (the API makes the label if the repository has none).
+fn ask_renovate_rebase(url: &str) -> Result<(), String> {
+    let (repo, number) = cts_core::github::pr_ref(url).ok_or_else(|| format!("PR の URL ではありません: {url}"))?;
+    gh(&["api", &format!("repos/{repo}/issues/{number}/labels"), "--method", "POST", "-f", &format!("labels[]={RENOVATE_REBASE_LABEL}")]).map(|_| ())
 }
 
 /// The PRs marked for auto review.
@@ -1436,7 +1598,7 @@ fn git_dirs(root: &std::path::Path) -> Vec<PathBuf> {
 }
 
 /// Checkouts on this machine: `<ghq root>/github.com/<owner>/<repo>` and the
-/// children of EXTRA_REPO_ROOTS, keyed by `owner/repo`.
+/// children of the REPO_ROOTS_SETTING folders, keyed by `owner/repo`.
 #[tauri::command(async)]
 fn local_repos(state: State<AppState>) -> Result<Vec<LocalRepo>, String> {
     let mut dirs = Vec::new();
@@ -1445,7 +1607,7 @@ fn local_repos(state: State<AppState>) -> Result<Vec<LocalRepo>, String> {
             dirs.extend(git_dirs(&owner.path()));
         }
     }
-    for root in EXTRA_REPO_ROOTS {
+    for root in state.db.lock().map_err(err)?.setting_lines(REPO_ROOTS_SETTING).map_err(err)? {
         dirs.extend(git_dirs(&home().join(root)));
     }
     let mut repos: Vec<LocalRepo> = Vec::new();
@@ -3059,7 +3221,7 @@ fn notify_review_requests(app: &AppHandle, db: &Db, seeded: &mut bool) -> Result
     let quiet = !*seeded && !db.has_review_notices().map_err(err)?;
     *seeded = true;
     db.end_review_notices(&prs.iter().map(|p| p.url.clone()).collect::<Vec<_>>()).map_err(err)?;
-    approve_renovate_prs(app, db, &prs);
+    tend_renovate_prs(app, db, &prs);
     for p in prs {
         let title = format!("{}#{} {}", p.repo, p.number, p.title);
         let Some(id) = db.add_review_notice(&p.url, &title, quiet).map_err(err)? else { continue };
@@ -3648,6 +3810,9 @@ fn main() {
             auto_review_urls,
             renovate_auto_approve,
             set_renovate_auto_approve,
+            renovate_stuck,
+            renovate_repos,
+            set_renovate_repos,
             review_drafts,
             submit_review_draft,
             set_auto_review_repo,
@@ -3749,10 +3914,10 @@ mod tests {
     fn a_repo_named_in_a_quick_prompt_is_picked_without_asking() {
         let repos = vec![
             LocalRepo { key: "mr04vv/claude-todo-sessions".into(), path: "/src/claude-todo-sessions".into() },
-            LocalRepo { key: "Atrae/wevox-cerberus".into(), path: "/src/wevox-cerberus".into() },
+            LocalRepo { key: "acme/billing-api".into(), path: "/src/billing-api".into() },
         ];
 
-        assert_eq!(repo_named_in_prompt("cerberusのリポジトリに移動して", &repos).as_deref(), Some("/src/wevox-cerberus"));
+        assert_eq!(repo_named_in_prompt("billing-apiのリポジトリに移動して", &repos).as_deref(), Some("/src/billing-api"));
         assert_eq!(repo_named_in_prompt("この設計について相談したい", &repos), None);
     }
 
@@ -3769,11 +3934,11 @@ mod tests {
     #[test]
     fn an_ambiguous_repo_name_is_left_unresolved() {
         let repos = vec![
-            LocalRepo { key: "wevox/cerberus".into(), path: "/src/cerberus".into() },
-            LocalRepo { key: "example/cerberus".into(), path: "/work/cerberus".into() },
+            LocalRepo { key: "acme/billing".into(), path: "/src/billing".into() },
+            LocalRepo { key: "example/billing".into(), path: "/work/billing".into() },
         ];
 
-        assert_eq!(repo_named_in_prompt("cerberusを直して", &repos), None);
+        assert_eq!(repo_named_in_prompt("billingを直して", &repos), None);
     }
 
     #[test]

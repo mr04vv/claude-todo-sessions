@@ -434,6 +434,14 @@ export interface Ci {
 }
 
 /** An open PR of the user's. */
+/// A Renovate PR the app could not take to the merge.
+export interface RenovateStuck {
+  url: string;
+  title: string;
+  reason: string;
+  since: number;
+}
+
 export interface MyPr {
   repo: string;
   number: number;
@@ -555,6 +563,11 @@ export const api = {
   /// The PRs marked for auto review.
   renovateAutoApprove: () => invoke<boolean>("renovate_auto_approve"),
   setRenovateAutoApprove: (on: boolean) => invoke<void>("set_renovate_auto_approve", { on }),
+  /// The repositories (owner/name) whose Renovate PRs are tended whoever they ask to review.
+  renovateRepos: () => invoke<string[]>("renovate_repos"),
+  setRenovateRepos: (repos: string[]) => invoke<void>("set_renovate_repos", { repos }),
+  /// The Renovate PRs only the user can move on, with why.
+  renovateStuck: () => invoke<RenovateStuck[]>("renovate_stuck"),
   autoReviewUrls: () => invoke<string[]>("auto_review_urls"),
   /// Marks a repository (owner/name) so each review asked of the user in it starts on its own; settings as for setAutoReview, null unmarks it.
   setAutoReviewRepo: (repo: string, settings: string | null, startNow = false) => invoke<void>("set_auto_review_repo", { repo, settings, startNow }),

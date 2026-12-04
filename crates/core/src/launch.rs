@@ -187,6 +187,25 @@ pub fn review_prompt(url: &str, agent: crate::Agent, auto: bool, cloud: bool) ->
     [head, submit, REVIEW_SUBMIT_HOW.to_string()].join("\n\n")
 }
 
+/// First prompt of a Cloud session that finds why a Renovate PR's checks
+/// (`failed`) fail. It changes nothing: it hands its finding back as JSON
+/// (`transcript::diagnosis`) and the app acts on it from the Mac.
+pub fn renovate_diagnosis_prompt(url: &str, failed: &[String]) -> String {
+    format!(
+        "Renovate の PR {url} の CI が失敗しています（失敗: {}）。原因を調べてください。日本語で答えてください。\n\n\
+         `gh pr view` と `gh pr diff` で更新内容を、`gh pr checks` と `gh run view --log-failed` で失敗のログを読み、更新するライブラリのリリースノートに破壊的変更があれば読み、リポジトリのコードがそれに依存しているかを確かめてください。\n\n\
+         結果は次の三つのどれかです。\n\
+         - rebase: Renovate の rebase で直る（ベースブランチの更新との衝突、ベース側で直った不具合、一時的な失敗）。\n\
+         - fix: このリポジトリのコードを変えれば直る（破壊的変更への追従など）。`fix` に、どこをどう変えるかを具体的に書く。\n\
+         - human: 破壊的変更が既存の機能に影響しそうな場合、原因が分からない場合、どちらにも当てはまらない場合。迷ったらこれ。\n\n\
+         コミット・push・PR の作成・コメントはしないでください（読むだけです）。調べ終わったら、最後のメッセージに、{} とだけ書いた行に続けて、次の形の JSON を ```json のコードブロックで出力してください。\n\n\
+         {}\n```json\n{{\"action\": \"rebase\", \"reason\": \"原因を一、二文で\", \"fix\": \"fix のときだけ、直し方\"}}\n```",
+        failed.join("・"),
+        crate::transcript::DIAGNOSIS_MARKER,
+        crate::transcript::DIAGNOSIS_MARKER,
+    )
+}
+
 /// The PR a review's first prompt is for, and whether it submits on its own.
 pub fn review_of_prompt(prompt: &str) -> Option<(String, bool)> {
     let rest = prompt.strip_prefix(CLAUDE_REVIEW).or_else(|| prompt.strip_prefix(CODEX_REVIEW.0).filter(|r| r.contains(CODEX_REVIEW.1)))?;
@@ -385,7 +404,7 @@ pub fn pr_created_after(prs: &Value, not_before: i64) -> Option<String> {
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` (as GitHub gives times) to Unix seconds.
-fn iso_to_epoch(s: &str) -> Option<i64> {
+pub fn iso_to_epoch(s: &str) -> Option<i64> {
     let s = s.strip_suffix('Z')?;
     let (date, time) = s.split_once('T')?;
     let [y, m, d]: [i64; 3] = date.split('-').map(|x| x.parse().ok()).collect::<Option<Vec<_>>>()?.try_into().ok()?;
@@ -643,6 +662,14 @@ mod review_tests {
         assert!(p.contains("提出しないでください"), "{p}");
         assert!(!p.contains("AskUserQuestion") && !p.contains(REVIEW_SUBMIT_HOW), "{p}");
         assert!(review_prompt(PR, Agent::Claude, true, false).contains(REVIEW_SUBMIT_HOW), "elsewhere it is still gh pr review");
+    }
+
+    #[test]
+    fn a_diagnosis_prompt_names_the_pr_the_failed_checks_and_the_marker_the_app_reads() {
+        let p = renovate_diagnosis_prompt("https://github.com/o/r/pull/9", &["build".into(), "lint".into()]);
+        assert!(p.contains("https://github.com/o/r/pull/9") && p.contains("build・lint"));
+        assert_eq!(p.matches("DIAGNOSIS_JSON").count(), 2, "told to write it, and shown how");
+        assert!(p.contains("コミット・push・PR の作成・コメントはしない"));
     }
 
     #[test]

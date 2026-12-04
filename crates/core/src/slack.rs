@@ -1106,12 +1106,12 @@ mod tests {
     #[test]
     fn the_people_to_mention_leave_out_bots_and_the_gone() {
         let v = json!({"ok": true, "members": [
-            {"id": "U1", "name": "mori", "real_name": "Mori Takuto", "profile": {"display_name": "森", "image_72": "https://a/1.png"}},
+            {"id": "U1", "name": "jdoe", "real_name": "Jane Doe", "profile": {"display_name": "ジェーン", "image_72": "https://a/1.png"}},
             {"id": "U2", "name": "bot", "is_bot": true, "profile": {}},
             {"id": "U3", "name": "gone", "deleted": true, "profile": {}},
             {"id": "USLACKBOT", "name": "slackbot", "profile": {}}
         ]});
-        assert_eq!(parse_members(&v), vec![Member { id: "U1".into(), name: "森".into(), handle: "mori".into(), real_name: Some("Mori Takuto".into()), image: Some("https://a/1.png".into()) }]);
+        assert_eq!(parse_members(&v), vec![Member { id: "U1".into(), name: "ジェーン".into(), handle: "jdoe".into(), real_name: Some("Jane Doe".into()), image: Some("https://a/1.png".into()) }]);
     }
 
     #[test]

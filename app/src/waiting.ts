@@ -5,9 +5,9 @@
 // session that stopped without submitting; and what an orchestrator handed
 // over. A subtask's PR is its orchestrator's to have fixed while one runs on
 // the Mac. One session counts once, whatever its reasons.
-import type { MyPr, Session, Todo } from "./api";
+import type { MyPr, RenovateStuck, Session, Todo } from "./api";
 
-export type WaitReason = "escalated" | "needs_input" | "changes" | "ci" | "review" | "review_failed";
+export type WaitReason = "escalated" | "needs_input" | "changes" | "ci" | "review" | "review_failed" | "renovate";
 
 /// A PR asking for the user's review.
 export interface ReviewAsk {
@@ -26,6 +26,8 @@ export interface WaitItem {
   session?: Session;
   todo?: Todo;
   review?: ReviewAsk;
+  /// A Renovate PR the app could not take to the merge.
+  renovate?: RenovateStuck;
   /// For the order: newest first.
   at: number;
 }
@@ -84,10 +86,12 @@ const LINE: Record<WaitReason, (i: WaitItem) => string> = {
   ci: (i) => (i.todo ? ciFailureLine(i.todo) : "CI が失敗"),
   review: (i) => (i.review ? `${shortRef(i.review)} のレビュー依頼` : "レビュー依頼"),
   review_failed: () => "レビューが提出されずに止まりました",
+  renovate: (i) => (i.renovate ? `${prRef(i.renovate.url)} ${i.renovate.reason}` : "Renovate が止まっています"),
 };
 
+/// `renovate`: the Renovate PRs the app could not take to the merge.
 /// `skipped`: the review requests (by URL) the user set aside; they do not wait.
-export function waitingOnYou({ todos, inbox, reviews, skipped = new Set(), now }: { todos: Todo[]; inbox: Session[]; reviews: ReviewAsk[]; skipped?: ReadonlySet<string>; now: number }): WaitItem[] {
+export function waitingOnYou({ todos, inbox, reviews, renovate = [], skipped = new Set(), now }: { todos: Todo[]; inbox: Session[]; reviews: ReviewAsk[]; renovate?: RenovateStuck[]; skipped?: ReadonlySet<string>; now: number }): WaitItem[] {
   const items = new Map<string, WaitItem>();
   const add = (key: string, reason: WaitReason, item: Omit<WaitItem, "key" | "reasons" | "line">) => {
     const known = items.get(key);
@@ -133,6 +137,9 @@ export function waitingOnYou({ todos, inbox, reviews, skipped = new Set(), now }
   for (const r of reviews) {
     if (skipped.has(r.url) || reviewSessions.some((s) => s.review_url === r.url && !s.hidden)) continue;
     add(`pr:${r.url}`, "review", { review: r, at: 0 });
+  }
+  for (const r of renovate) {
+    if (!skipped.has(r.url)) add(`pr:${r.url}`, "renovate", { renovate: r, at: r.since });
   }
   return [...items.values()].map((i) => ({ ...i, line: LINE[i.reasons[0]](i) })).sort((a, b) => b.at - a.at);
 }

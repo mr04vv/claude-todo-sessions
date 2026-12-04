@@ -116,6 +116,15 @@ test("a review request the user set aside does not wait on them", () => {
   assert.deepEqual(keys(asked), ["pr:https://github.com/o/web/pull/62"]);
 });
 
+test("a Renovate PR the app could not take to the merge waits on you, with why, until set aside", () => {
+  const stuck = { url: "https://github.com/o/web/pull/9", title: "update x", reason: "メジャーアップデートを含みます", since: NOW - 60 };
+  const items = waitingOnYou({ todos: [], inbox: [], reviews: [], renovate: [stuck], now: NOW });
+  assert.deepEqual(keys(items), ["pr:https://github.com/o/web/pull/9"]);
+  assert.equal(items[0].line, "o/web#9 メジャーアップデートを含みます");
+  assert.ok(!isReviewAsk(items[0]), "it is not counted among the reviews not yet started");
+  assert.deepEqual(waitingOnYou({ todos: [], inbox: [], reviews: [], renovate: [stuck], skipped: new Set([stuck.url]), now: NOW }), []);
+});
+
 test("a review that stopped without submitting waits on you once it settles", () => {
   const stopped = (ago: number, patch: Partial<Session> = {}) => session("r", { state: "idle", state_at: NOW - ago, review_url: pr(61).url, ...patch });
   assert.ok(!isFailedReview(stopped(REVIEW_SETTLE_SECS - 1), NOW), "the review may still be going in");

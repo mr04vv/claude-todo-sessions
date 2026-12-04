@@ -688,6 +688,19 @@ CREATE TABLE IF NOT EXISTS auto_review_repos (
 );
 -- On/off switches the user sets; a name present is on.
 CREATE TABLE IF NOT EXISTS flags (name TEXT PRIMARY KEY);
+-- Values the user sets (a list is one value, a line each); nothing of one's own goes in the code.
+CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- What the app did about each open Renovate PR: `diagnosing` (a session looks
+-- at its failing checks), `rebased` (Renovate was asked to), `stuck` (the user's).
+CREATE TABLE IF NOT EXISTS renovate_prs (
+    url TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    head TEXT NOT NULL DEFAULT '',
+    session_id TEXT,
+    since INTEGER NOT NULL
+);
 -- The review a Cloud session handed back (see transcript::review_draft);
 -- kept once submitted so the session's last message is not taken twice.
 CREATE TABLE IF NOT EXISTS review_drafts (
@@ -911,6 +924,22 @@ impl SessionState {
 }
 
 /// Unix seconds.
+/// What the app did about an open Renovate PR (`renovate_prs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RenovatePr {
+    pub url: String,
+    pub title: String,
+    pub state: String,
+    pub reason: String,
+    pub head: String,
+    pub session_id: Option<String>,
+    pub since: i64,
+}
+
+fn renovate_pr_from_row(r: &Row) -> rusqlite::Result<RenovatePr> {
+    Ok(RenovatePr { url: r.get(0)?, title: r.get(1)?, state: r.get(2)?, reason: r.get(3)?, head: r.get(4)?, session_id: r.get(5)?, since: r.get(6)? })
+}
+
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2009,6 +2038,67 @@ impl Db {
         let mut stmt = self.conn.prepare("SELECT session_id, pr_url, payload FROM review_drafts WHERE submitted_at IS NULL ORDER BY rowid")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn renovate_pr(&self, url: &str) -> Result<Option<RenovatePr>> {
+        Ok(self
+            .conn
+            .query_row("SELECT url, title, state, reason, head, session_id, since FROM renovate_prs WHERE url = ?1", [url], renovate_pr_from_row)
+            .optional()?)
+    }
+
+    /// Records what was done about the PR at `head`. True when its state is
+    /// new (`since` is when it entered that state).
+    pub fn set_renovate_pr(&self, url: &str, title: &str, state: &str, reason: &str, head: &str, session_id: Option<&str>) -> Result<bool> {
+        let changed = self.renovate_pr(url)?.is_none_or(|r| r.state != state);
+        self.conn.execute(
+            "INSERT INTO renovate_prs (url, title, state, reason, head, session_id, since) VALUES (?1, ?7, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (url) DO UPDATE SET title = ?7, reason = ?3, head = ?4, session_id = ?5,
+               since = CASE WHEN state = ?2 THEN since ELSE ?6 END, state = ?2",
+            params![url, state, reason, head, session_id, now(), title],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn forget_renovate_pr(&self, url: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM renovate_prs WHERE url = ?1", [url])?;
+        Ok(())
+    }
+
+    /// Forgets the PRs not in `open` (merged or closed).
+    pub fn keep_renovate_prs(&self, open: &[String]) -> Result<()> {
+        for r in self.renovate_prs()? {
+            if !open.contains(&r.url) {
+                self.forget_renovate_pr(&r.url)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn renovate_prs(&self) -> Result<Vec<RenovatePr>> {
+        let mut stmt = self.conn.prepare("SELECT url, title, state, reason, head, session_id, since FROM renovate_prs ORDER BY since")?;
+        let rows = stmt.query_map([], renovate_pr_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The PRs only the user can move on.
+    pub fn renovate_stuck(&self) -> Result<Vec<RenovatePr>> {
+        Ok(self.renovate_prs()?.into_iter().filter(|r| r.state == "stuck").collect())
+    }
+
+    /// The lines of the setting (empty when it is not set).
+    pub fn setting_lines(&self, name: &str) -> Result<Vec<String>> {
+        let value: Option<String> = self.conn.query_row("SELECT value FROM settings WHERE name = ?1", [name], |r| r.get(0)).optional()?;
+        Ok(value.unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+    }
+
+    pub fn set_setting_lines(&self, name: &str, lines: &[String]) -> Result<()> {
+        if lines.is_empty() {
+            self.conn.execute("DELETE FROM settings WHERE name = ?1", [name])?;
+        } else {
+            self.conn.execute("INSERT INTO settings (name, value) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET value = ?2", params![name, lines.join("\n")])?;
+        }
+        Ok(())
     }
 
     pub fn flag(&self, name: &str) -> Result<bool> {

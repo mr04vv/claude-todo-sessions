@@ -275,6 +275,49 @@ pub fn renovate_verdict(view: &Value, me: &str) -> RenovateVerdict {
     RenovateVerdict::Approve
 }
 
+/// What the app does next with a Renovate PR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenovateStep {
+    Approve,
+    /// Have a session find out why the checks (named) failed.
+    Diagnose(Vec<String>),
+    /// Nothing the app can do: the user's, for this reason.
+    Stuck(String),
+    Wait,
+}
+
+/// What the app has done about a PR before (`renovate_prs`): `state` is
+/// `diagnosing`, `rebased` or `stuck`, at `head`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenovateRecord {
+    pub state: String,
+    pub head: String,
+}
+
+/// How long a Renovate PR may stay open before it is the user's to look at.
+pub const RENOVATE_STALE_SECS: i64 = 3 * 24 * 3600;
+const SECS_PER_DAY: i64 = 24 * 3600;
+
+/// The next step for a PR whose `verdict` is given, `head` is its latest
+/// commit and `age_secs` how long it has been open.
+pub fn renovate_step(verdict: &RenovateVerdict, record: Option<&RenovateRecord>, head: &str, age_secs: i64) -> RenovateStep {
+    match verdict {
+        RenovateVerdict::Approve => return RenovateStep::Approve,
+        RenovateVerdict::Major => return RenovateStep::Stuck("メジャーアップデートを含みます".into()),
+        RenovateVerdict::Unknown => return RenovateStep::Stuck("更新内容を読み取れません（ダイジェストか、本文が切れています）".into()),
+        _ => {}
+    }
+    if age_secs >= RENOVATE_STALE_SECS {
+        return RenovateStep::Stuck(format!("{}日以上マージされていません", age_secs / SECS_PER_DAY));
+    }
+    let RenovateVerdict::Failed(names) = verdict else { return RenovateStep::Wait };
+    match record {
+        Some(r) if r.state == "rebased" && r.head != head => RenovateStep::Stuck(format!("rebase のあとも CI が失敗しています（{}）", names.join("・"))),
+        Some(r) if r.head == head => RenovateStep::Wait,
+        _ => RenovateStep::Diagnose(names.clone()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,6 +375,39 @@ mod tests {
         assert_eq!(renovate_verdict(&seen, "me"), RenovateVerdict::Skip);
         seen["reviews"] = serde_json::json!([{"author": {"login": "me"}, "state": "APPROVED", "commit": {"oid": "older"}}, {"author": {"login": "you"}, "state": "APPROVED", "commit": {"oid": "abc"}}]);
         assert_eq!(renovate_verdict(&seen, "me"), RenovateVerdict::Approve, "an older head, or someone else's review, does not count");
+    }
+
+    fn recorded(state: &str, head: &str) -> Option<RenovateRecord> {
+        Some(RenovateRecord { state: state.into(), head: head.into() })
+    }
+
+    #[test]
+    fn a_renovate_pr_goes_from_green_to_approved_and_from_red_to_a_diagnosis() {
+        let failed = RenovateVerdict::Failed(vec!["build".into()]);
+        assert_eq!(renovate_step(&RenovateVerdict::Approve, None, "a", 0), RenovateStep::Approve);
+        assert_eq!(renovate_step(&failed, None, "a", 0), RenovateStep::Diagnose(vec!["build".into()]));
+        assert_eq!(renovate_step(&failed, recorded("diagnosing", "a").as_ref(), "a", 0), RenovateStep::Wait, "the session is still looking");
+        assert_eq!(renovate_step(&failed, recorded("rebased", "a").as_ref(), "a", 0), RenovateStep::Wait, "Renovate has yet to rebase");
+        assert_eq!(renovate_step(&failed, recorded("stuck", "a").as_ref(), "a", 0), RenovateStep::Wait, "already the user's");
+        assert_eq!(renovate_step(&failed, recorded("stuck", "a").as_ref(), "b", 0), RenovateStep::Diagnose(vec!["build".into()]), "a new commit is new information");
+        assert_eq!(renovate_step(&RenovateVerdict::Pending, None, "a", 0), RenovateStep::Wait);
+        assert_eq!(renovate_step(&RenovateVerdict::Skip, None, "a", 0), RenovateStep::Wait);
+    }
+
+    #[test]
+    fn what_a_rebase_did_not_mend_or_the_app_cannot_judge_goes_to_the_user() {
+        let failed = RenovateVerdict::Failed(vec!["build".into(), "lint".into()]);
+        assert_eq!(renovate_step(&failed, recorded("rebased", "a").as_ref(), "b", 0), RenovateStep::Stuck("rebase のあとも CI が失敗しています（build・lint）".into()));
+        assert!(matches!(renovate_step(&RenovateVerdict::Major, None, "a", 0), RenovateStep::Stuck(_)));
+        assert!(matches!(renovate_step(&RenovateVerdict::Unknown, None, "a", 0), RenovateStep::Stuck(_)));
+    }
+
+    #[test]
+    fn a_pr_open_for_days_is_the_users_whatever_its_state() {
+        let old = 4 * 24 * 3600;
+        assert_eq!(renovate_step(&RenovateVerdict::Pending, None, "a", old), RenovateStep::Stuck("4日以上マージされていません".into()));
+        assert_eq!(renovate_step(&RenovateVerdict::Skip, None, "a", old), RenovateStep::Stuck("4日以上マージされていません".into()), "approved, yet not merged");
+        assert_eq!(renovate_step(&RenovateVerdict::Approve, None, "a", old), RenovateStep::Approve, "green still gets its approval");
     }
 
     #[test]

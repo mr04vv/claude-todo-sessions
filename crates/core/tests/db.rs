@@ -1794,3 +1794,37 @@ fn a_pr_is_reviewed_once_a_review_session_was_started_for_it() {
     assert!(db.has_review_session_for(pr).unwrap());
     assert!(!db.has_review_session_for("https://github.com/o/r/pull/2").unwrap());
 }
+
+#[test]
+fn what_the_app_did_about_a_renovate_pr_is_kept_until_the_pr_goes() {
+    let (_d, db) = open();
+    let (a, b) = ("https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2");
+    assert!(db.renovate_pr(a).unwrap().is_none());
+    assert!(db.set_renovate_pr(a, "bump x", "diagnosing", "", "h1", Some("cse_1")).unwrap(), "a first record is a change");
+    let r = db.renovate_pr(a).unwrap().unwrap();
+    assert_eq!((r.title.as_str(), r.state.as_str(), r.head.as_str(), r.session_id.as_deref()), ("bump x", "diagnosing", "h1", Some("cse_1")));
+    assert!(db.set_renovate_pr(a, "bump x", "stuck", "原因", "h1", None).unwrap());
+    let since = db.renovate_pr(a).unwrap().unwrap().since;
+    assert!(!db.set_renovate_pr(a, "bump x", "stuck", "別の原因", "h2", None).unwrap(), "stuck again is no news");
+    let again = db.renovate_pr(a).unwrap().unwrap();
+    assert_eq!((again.reason.as_str(), again.head.as_str(), again.since), ("別の原因", "h2", since));
+    db.set_renovate_pr(b, "bump y", "rebased", "", "h1", None).unwrap();
+    assert_eq!(db.renovate_stuck().unwrap().iter().map(|r| r.url.as_str()).collect::<Vec<_>>(), vec![a]);
+    db.keep_renovate_prs(&[b.to_string()]).unwrap();
+    assert!(db.renovate_pr(a).unwrap().is_none());
+    assert!(db.renovate_pr(b).unwrap().is_some());
+    db.forget_renovate_pr(b).unwrap();
+    assert!(db.renovate_pr(b).unwrap().is_none());
+}
+
+#[test]
+fn a_list_setting_keeps_its_lines_and_is_empty_until_set() {
+    let (_d, db) = open();
+    assert!(db.setting_lines("repos").unwrap().is_empty());
+    db.set_setting_lines("repos", &["acme/web".into(), "acme/api".into()]).unwrap();
+    assert_eq!(db.setting_lines("repos").unwrap(), ["acme/web", "acme/api"]);
+    db.set_setting_lines("repos", &["acme/web".into()]).unwrap();
+    assert_eq!(db.setting_lines("repos").unwrap(), ["acme/web"]);
+    db.set_setting_lines("repos", &[]).unwrap();
+    assert!(db.setting_lines("repos").unwrap().is_empty());
+}

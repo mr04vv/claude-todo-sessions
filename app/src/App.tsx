@@ -92,6 +92,7 @@ import {
   type SessionState,
   type StartOptions,
   type Status,
+  type RenovateStuck,
   type Todo,
   type Agent,
 } from "./api";
@@ -339,7 +340,7 @@ const collision: CollisionDetection = ({ collisionRect, droppableRects, droppabl
 /// sessions push, or the no-repository lane.
 const laneKey = (repos: string[] | undefined) => repos?.[0] ?? NO_REPO_LANE;
 
-/// "Atrae/wevox-rest-bff" → "wevox-rest-bff" for compact tags.
+/// "acme/web-app" → "web-app" for compact tags.
 const repoName = (repo: string) => repo.split("/").pop() ?? repo;
 
 const isGithubRepo = (key: string) => key.includes("/");
@@ -372,7 +373,7 @@ function githubTarget(todo: Todo): string | null {
   return todo.pr_url ?? todo.issue_url ?? (repo ? GITHUB + repo : null);
 }
 
-/// "wevox-mono-web#11766" for an issue or PR URL, else "#<todo id>".
+/// "web-app#1176" for an issue or PR URL, else "#<todo id>".
 function todoRef(todo: Todo): string {
   const ref = issueRef(todo.issue_url) ?? issueRef(todo.pr_url);
   return ref ? repoName(ref) : `#${todo.id}`;
@@ -2774,6 +2775,7 @@ const WAIT_WORD: Record<WaitItem["reasons"][number], string> = {
   ci: "CI 失敗",
   review: "レビュー依頼",
   review_failed: "レビュー失敗",
+  renovate: "Renovate",
 };
 
 const ARTIFACT_KIND: Record<Artifact["kind"], string> = { artifact: "アーティファクト", doc: "ドキュメント", file: "ファイル" };
@@ -4246,6 +4248,8 @@ function useReviewStarter(local: LocalRepo[], run: (f: () => Promise<unknown>) =
   return { startReview, starting };
 }
 
+/// How often the page asks for the Renovate PRs that wait on the user.
+const RENOVATE_STUCK_POLL_MS = 30000;
 /// How often the page asks for the reviews Cloud sessions handed back.
 const REVIEW_DRAFTS_POLL_MS = 5000;
 /// How a draft's event reads, in GitHub's words.
@@ -4433,6 +4437,16 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
       await api.setRenovateAutoApprove(on);
       setApproveRenovate(on);
     });
+  const [renovateRepos, setRenovateRepos] = useState<string[]>([]);
+  useEffect(() => void api.renovateRepos().then(setRenovateRepos, () => {}), []);
+  const saveRenovateRepos = (text: string) => {
+    const repos = [...new Set(text.split(/[\s,]+/).filter((r) => r.includes("/")))];
+    if (repos.join() === renovateRepos.join()) return;
+    run(async () => {
+      await api.setRenovateRepos(repos);
+      setRenovateRepos(repos);
+    });
+  };
   const [autoRepos, setAutoRepos] = useState<Set<string>>(new Set());
   useEffect(() => void api.autoReviewRepos().then((repos) => setAutoRepos(new Set(repos)), () => {}), []);
   const setAutoReviewRepo = (p: ReviewTarget, on: boolean) =>
@@ -4751,10 +4765,19 @@ function PrsPage({ prs, prsLoading, prError, todos, sessions, submitted, local, 
                 <b>Renovate</b>
                 <span className="muted">{renovateReview.length}</span>
               </div>
-              <label className="toggle pad" title="チェックすると、アプリが起動している間、5 分おきに Renovate の依頼を調べ、CI がすべて通っていて、メジャーアップデートを含まない PR を自動でアプルーブします。バージョンが読み取れないもの（ダイジェストなど）や、ドラフト、すでにレビューした PR は対象外です">
+              <label className="toggle pad" title="チェックすると、アプリが起動している間、5 分おきに Renovate の PR（依頼が来ているものと、決めたリポジトリのもの）を調べます。CI がすべて通っていてメジャーアップデートを含まないものはアプルーブ（新しいコミットのたびに付け直し）、CI が失敗したものは Cloud のセッションに原因を調べさせ、rebase で直るなら Renovate に頼みます。直せないもの、メジャー更新、読み取れないもの、3 日以上マージされないものは、あなた待ちに出します">
                 <input type="checkbox" checked={approveRenovate} onChange={(ev) => toggleApproveRenovate(ev.target.checked)} />
-                CI が通っていたら自動でアプルーブする（メジャーアップデートを除く）
+                Renovate の PR を自動で進める（CI が通ればアプルーブ・失敗は原因を調べる）
               </label>
+              <input
+                key={renovateRepos.join()}
+                className="filter-search"
+                defaultValue={renovateRepos.join(", ")}
+                placeholder="自動で進めるリポジトリ（owner/name をカンマか空白で区切る）"
+                title="依頼が来ていなくても、ここに書いたリポジトリの Renovate の PR を自動で進めます。入力欄を離れると保存します"
+                onBlur={(e) => saveRenovateRepos(e.target.value)}
+                onKeyDown={(e) => isEnter(e) && e.currentTarget.blur()}
+              />
               {prs && renovateReview.length === 0 && <p className="muted pad">ありません。</p>}
               <ul className="rows">
                 {renovateReview.map(reviewRow)}
@@ -6288,6 +6311,8 @@ interface WorkRow {
   key: string;
   todo?: Todo;
   session?: Session;
+  /// A PR's page, for a row that is no todo or session's.
+  url?: string;
 }
 
 /// 作業's list as 作業 and ⌘⇧K show it: あなた待ち (but the review requests
@@ -6486,7 +6511,7 @@ function WorkRail({ board, waiting, pick, child, closed, listKeys, sort, order, 
   const todoText = (t: Todo): string[] => [`#${t.id}`, t.title, ...t.repos, ...t.sessions.flatMap((x) => sessionText(x).filter((v): v is string => !!v))];
   const listed = workListOf(board, waiting, sort, order, showEnded || words.length > 0, words.length > 0);
   const { todos, asks, timeOf, endedCount: ended } = listed;
-  const shownWaits = listed.waits.filter((w) => found(w.line, w.review?.title, ...(w.todo ? todoText(w.todo) : []), ...sessionText(w.session)));
+  const shownWaits = listed.waits.filter((w) => found(w.line, w.review?.title, w.renovate?.title, ...(w.todo ? todoText(w.todo) : []), ...sessionText(w.session)));
   const workRows = listed.work.filter((r) =>
     r.todo ? found(...todoText(r.todo), ...board.todos.filter((c) => c.parent_id === r.todo!.id).flatMap(todoText)) : found(...sessionText(r.session)),
   );
@@ -6511,10 +6536,11 @@ function WorkRail({ board, waiting, pick, child, closed, listKeys, sort, order, 
   const childKey = (c: Todo) => `c${c.id}`;
   const shownChildren = (r: WorkRow) => (r.todo && isOpen(r.todo.id) ? subtasksOf(r.todo.id) : []);
   const rows: WorkRow[] = [
-    ...shownWaits.map((w) => ({ key: `w:${w.key}`, todo: w.todo, session: w.session })),
+    ...shownWaits.map((w) => ({ key: `w:${w.key}`, todo: w.todo, session: w.session, url: w.renovate?.url })),
     ...workRows.flatMap((r) => [r, ...shownChildren(r).map((c): WorkRow => ({ key: childKey(c), todo: c }))]),
   ];
-  const open = (r: WorkRow) => (r.todo ? onPick({ todo: r.todo.id }) : r.session ? onPick({ session: r.session.session_id }) : undefined);
+  const openLink = useOpenLink(report);
+  const open = (r: WorkRow) => (r.todo ? onPick({ todo: r.todo.id }) : r.session ? onPick({ session: r.session.session_id }) : r.url ? openLink(r.url) : undefined);
   const { cursorId, setCursor, list } = useRowCursor(
     // In the order shown: あなた待ち (the review requests not started last in it), then the work.
     [QUICK_ROW, ...shownWaits.map((w) => `w:${w.key}`), ...(asks > 0 ? [ASKS_ROW] : []), ...rows.filter((r) => !r.key.startsWith("w:")).map((r) => r.key)],
@@ -6757,7 +6783,7 @@ function WorkRail({ board, waiting, pick, child, closed, listKeys, sort, order, 
             <ul className="rows compact">
               {shownWaits.map((w) => {
                 const key = `w:${w.key}`;
-                const r: WorkRow = { key, todo: w.todo, session: w.session };
+                const r: WorkRow = { key, todo: w.todo, session: w.session, url: w.renovate?.url };
                 return (
                   <li key={key} data-row={key} className={`row work-row wait-row${key === shownCursor ? " cursor" : ""}`} onClick={() => open(r)}>
                     <span className="work-line">
@@ -6766,7 +6792,7 @@ function WorkRail({ board, waiting, pick, child, closed, listKeys, sort, order, 
                         {w.reasons.map((x) => WAIT_WORD[x]).join("・")}
                       </span>
                       {w.todo && <span className="mono muted">#{w.todo.id}</span>}
-                      <span className="row-title ellipsis">{w.session ? sessionLabel(w.session) : (w.todo?.title ?? w.review?.title)}</span>
+                      <span className="row-title ellipsis">{w.session ? sessionLabel(w.session) : (w.todo?.title ?? w.review?.title ?? w.renovate?.title)}</span>
                     </span>
                     <span className="ask-line" title={w.line}>
                       <span>{w.line}</span>
@@ -8218,7 +8244,15 @@ export default function App() {
       if (!next.delete(url)) next.add(url);
       return next;
     });
-  const waiting = waitingOnYou({ todos: allTodos, inbox: board?.inbox ?? [], reviews: (prs?.review ?? []).filter((p) => !isRenovate(p)), skipped: skippedReviews, now: Date.now() / 1000 });
+  // What the app could not take to the merge (it looks every few minutes).
+  const [renovateStuck, setRenovateStuck] = useState<RenovateStuck[]>([]);
+  useEffect(() => {
+    const load = () => pageVisible() && api.renovateStuck().then(setRenovateStuck, () => {});
+    load();
+    const t = setInterval(load, RENOVATE_STUCK_POLL_MS);
+    return () => clearInterval(t);
+  }, []);
+  const waiting = waitingOnYou({ todos: allTodos, inbox: board?.inbox ?? [], reviews: (prs?.review ?? []).filter((p) => !isRenovate(p)), renovate: renovateStuck, skipped: skippedReviews, now: Date.now() / 1000 });
   waitingKeys.current = waiting.map((w) => w.key);
   /// あなた待ち: 作業, whose list has it at the top.
   const showWaiting = () => goSpace("work");
@@ -8373,15 +8407,15 @@ export default function App() {
     if (!board) return [];
     const now = new Date();
     const { waits, asks, work, timeOf } = workListOf(board, waiting, workSort, workOrder, false);
-    const open = (todo: Todo | undefined, s: Session | undefined) => () => (todo ? openWork({ todo: todo.id }) : s && openWork({ session: s.session_id }));
+    const open = (todo: Todo | undefined, s: Session | undefined, url?: string) => () => (todo ? openWork({ todo: todo.id }) : s ? openWork({ session: s.session_id }) : url && openInBrowser(url));
     return [
       ...waits.map((w) => ({
         key: `wait:${w.key}`,
         group: "あなた待ち",
         icon: w.session ? <StateBadge state={w.session.state} unread={w.session.unread} /> : undefined,
-        label: `${w.reasons.map((x) => WAIT_WORD[x]).join("・")}：${w.todo ? `#${w.todo.id} ` : ""}${w.session ? sessionLabel(w.session) : (w.todo?.title ?? w.review?.title ?? "")}`,
+        label: `${w.reasons.map((x) => WAIT_WORD[x]).join("・")}：${w.todo ? `#${w.todo.id} ` : ""}${w.session ? sessionLabel(w.session) : (w.todo?.title ?? w.review?.title ?? w.renovate?.title ?? "")}`,
         hint: w.line,
-        run: open(w.todo, w.session),
+        run: open(w.todo, w.session, w.renovate?.url),
       })),
       ...(asks > 0 ? [{ key: "asks", group: "あなた待ち", label: `まだ始めていないレビュー依頼 ${asks} 件`, hint: "管理の PR で始めます", run: () => setView("prs") }] : []),
       ...work.map((r) => {
