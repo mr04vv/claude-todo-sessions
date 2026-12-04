@@ -25,7 +25,6 @@ export type Action =
   | "spaceWork"
   | "spaceStudy"
   | "spaceBrowser"
-  | "spaceSlack"
   | "spaceArtifacts"
   | "focusUrl"
   | "terminalLinks"
@@ -64,21 +63,6 @@ export type Action =
   | "workSort"
   | "workMoveDown"
   | "workMoveUp"
-  | "slackFilter"
-  | "slackCompose"
-  | "slackDone"
-  | "slackForget"
-  | "slackMute"
-  | "slackMuteChannel"
-  | "slackBookmark"
-  | "slackReact"
-  | "slackReply"
-  | "slackTodo"
-  | "slackOpen"
-  | "slackScrollDown"
-  | "slackScrollUp"
-  | "slackNarrower"
-  | "slackWider"
   | "studyPick"
   | "studyRead"
   | "studyBrowser"
@@ -244,7 +228,6 @@ const KEYS: Record<Action, string> = {
   spaceWork: "cmd+2",
   spaceStudy: "cmd+3",
   spaceBrowser: "cmd+4",
-  spaceSlack: "cmd+5",
   spaceArtifacts: "cmd+6",
   focusUrl: "cmd+l",
   terminalLinks: "cmd+shift+l",
@@ -284,21 +267,6 @@ const KEYS: Record<Action, string> = {
   workSort: "s",
   workMoveDown: "shift+j",
   workMoveUp: "shift+k",
-  slackFilter: "f",
-  slackDone: "e",
-  slackForget: "d",
-  slackCompose: "c",
-  slackMute: "m",
-  slackMuteChannel: "shift+m",
-  slackBookmark: "b",
-  slackReact: ":",
-  slackReply: "r",
-  slackTodo: "t",
-  slackOpen: "o",
-  slackScrollDown: "shift+j",
-  slackScrollUp: "shift+k",
-  slackNarrower: "[",
-  slackWider: "]",
   studyPick: " ",
   studyRead: "cmd+Enter",
   studyBrowser: "o",
@@ -357,7 +325,7 @@ export function matchesCombo(e: KeyboardEvent, combo: string, exact = false): bo
 }
 
 /// The keys that open something (a session, a page), besides Enter.
-const OPENING: Action[] = ["session", "link", "slackOpen", "studyBrowser"];
+const OPENING: Action[] = ["session", "link", "studyBrowser"];
 
 /// Whether a key with ctrl is one that opens, ctrl asking for the default
 /// browser: Enter (⌘Enter too), or an opening key, ctrl being none of its own.

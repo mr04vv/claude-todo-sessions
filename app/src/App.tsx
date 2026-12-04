@@ -29,7 +29,6 @@ import {
   SPACE_EVENT,
   REVIEW_SUBMITTED_EVENT,
   OPEN_TODO_EVENT,
-  OPEN_SLACK_EVENT,
   BROWSER_TRANSLATED_EVENT,
   type ReviewRunner,
   type ReviewDraft,
@@ -77,16 +76,6 @@ import {
   type CiState,
   type TodoEvent,
   type Artifact,
-  type MutedChannel,
-  type SlackAccount,
-  type SlackMentionable,
-  type SlackChannel,
-  type SlackAttachment,
-  type SlackFile,
-  type SlackUpload,
-  type SlackThreadMessage,
-  type SlackView,
-  SLACK_POSTED_EVENT,
   type Peek,
   type Session,
   type SessionState,
@@ -97,13 +86,10 @@ import {
   type Agent,
 } from "./api";
 import { TYPING, useTodoKeys } from "./todoKeys";
-import { emojiChoices, emojiInline, parseSlack, slackPlain, type Inline } from "./slackText";
-import { nameToEmoji } from "gemoji";
-import { bookmarkItems, slackItems, type SlackItem } from "./slackItems";
 // The app's icon (src-tauri/icons/icon.svg), as the sidebar's logo too.
 import logoUrl from "../src-tauri/icons/icon.svg?url";
 import { ACTIONS, allKeys, keyLabel, keyOf, matches, type Action } from "./keymap";
-import { addressToUrl, fileUrl, findTabFor, insertAfter, isSplitRight, isWorkPage, nextAfterClose, pathOfFileUrl, rightChildren, SEARCH_URL } from "./tabs";
+import { addressToUrl, fileUrl, findTabFor, isSplitRight, isWorkPage, nextAfterClose, pathOfFileUrl, rightChildren, SEARCH_URL } from "./tabs";
 import { opensOutside } from "./outside";
 import { shortMoney } from "./usage";
 import { ageGroup, arrange, inWorkOrder, moveTo, type WorkSort } from "./order";
@@ -162,10 +148,10 @@ const HERDR_SESSION_KEY = "herdrSession";
 
 /// The spaces (場), each the home of one kind of object: 管理 the todos and
 /// PRs; 作業 the sessions; 学習 the readings; ブラウザ the pages; then what
-/// comes in: Slack, and the artifacts sessions made. ⌘1–⌘6 go to them, and
+/// comes in: the artifacts sessions made. ⌘1–⌘4 and ⌘6 go to them, and
 /// each shows what it showed last.
-type Space = "manage" | "work" | "study" | "browser" | "slack" | "artifacts";
-const SPACE_KEYS = ["manage", "work", "study", "browser", "slack", "artifacts"] as const;
+type Space = "manage" | "work" | "study" | "browser" | "artifacts";
+const SPACE_KEYS = ["manage", "work", "study", "browser", "artifacts"] as const;
 const SPACE_KEY = "space";
 
 /// 管理's pages. `doing`: the Todo page's list of what is Doing (today's work), on its own;
@@ -2899,1262 +2885,6 @@ function ArtifactsPage({ artifacts, todos, madeIn, report, run, onOpenTodo }: {
   );
 }
 
-type SlackFilter = "unread" | "mention" | "thread" | "read" | "bookmark";
-const SLACK_FILTERS: SlackFilter[] = ["unread", "mention", "thread", "read", "bookmark"];
-const SLACK_FILTER_LABEL: Record<SlackFilter, string> = { unread: "未読", mention: "メンション", thread: "スレッド", read: "既読", bookmark: "ブックマーク" };
-const SLACK_EMPTY: Record<SlackFilter, string> = {
-  unread: "未読はありません。",
-  mention: "未読はありません。",
-  thread: "未読はありません。",
-  read: "既読はまだありません。",
-  bookmark: "ブックマークはまだありません。スレッドで選んでいるメッセージ（⇧J ⇧K で選ぶ）を B でブックマークします。",
-};
-/// The Slack page's list width (px), dragged by its edge and kept.
-const SLACK_LIST_KEY = "slackListWidth";
-const SLACK_LIST_WIDTH = { min: 260, max: 720, initial: 380, step: 40 };
-
-const mentionKey = (m: { channel: string; ts: string }) => `m:${m.channel}:${m.ts}`;
-
-/// 「Todo にする」's memo: who said it where, what, and its link.
-const slackMemo = (i: SlackItem) => `Slack #${i.channelName} の ${i.userName}さんから:\n${i.text}\n\n${i.permalink}`;
-
-/// Slack (#27, #28): the unread mentions of the user and of their user
-/// groups, and the threads they are in with new replies, newest first. One
-/// is read once opened (it leaves the unread when another is) or Done (e);
-/// 既読 shows the read rows.
-function SlackPage({ slack, pick, onPicked, run, report, onSettings, onTodo }: {
-  slack: SlackView;
-  /// A mention to show (a notification's click), by mentionKey.
-  pick: string | null;
-  /// The pick shown: it is let go, so coming back to Slack does not show it again.
-  onPicked: () => void;
-  run: (f: () => Promise<unknown>) => void;
-  report: (e: unknown) => void;
-  onSettings: () => void;
-  /// 「Todo にする」: the new todo dialog with this memo.
-  onTodo: (memo: string) => void;
-}) {
-  const [filter, setFilter] = useState<SlackFilter>("unread");
-  const items = slackItems(slack.messages, slack.threads);
-  const marked = bookmarkItems(slack.bookmarks);
-  // A notification names a mention: its thread's row is picked.
-  const rowOf = (mention: string | null) => items.find((i) => i.mentions.some((m) => mentionKey(m) === mention))?.key ?? null;
-  const [selected, setSelected] = useState<string | null>(() => rowOf(pick));
-  useEffect(() => {
-    if (!pick) return;
-    open(rowOf(pick));
-    onPicked();
-  }, [pick]); // eslint-disable-line react-hooks/exhaustive-deps
-  const [width, setWidth] = useState(() => loadJson<number>(SLACK_LIST_KEY, SLACK_LIST_WIDTH.initial));
-  // The right side: a new message being written, or the one just posted.
-  const [composing, setComposing] = useState(false);
-  const [posted, setPosted] = useState<SlackItem | null>(null);
-  const openInBrowser = useContext(BrowserContext);
-  const openLink = (url: string) => (openInBrowser ? openInBrowser(url) : void api.openLink(url).catch(report));
-  const unread = items.filter((i) => !i.read);
-  const counts: Record<SlackFilter, number> = {
-    unread: unread.length,
-    mention: unread.filter((i) => i.mention && i.via === null).length,
-    thread: unread.filter((i) => i.newReplies > 0).length,
-    read: items.length - unread.length,
-    bookmark: marked.length,
-  };
-  const inFilter = (i: SlackItem) =>
-    filter === "bookmark"
-      ? i.kind === "bookmark"
-      : i.kind !== "bookmark" && (filter === "read" ? i.read : !i.read && (filter === "unread" || (filter === "thread" ? i.newReplies > 0 : i.mention && i.via === null)));
-  // The one picked stays while it is read, so it does not jump away.
-  const shown = [...items, ...marked].filter((i) => i.key === selected || inFilter(i));
-  const current = items.find((i) => i.key === selected) ?? marked.find((i) => i.key === selected) ?? (posted?.key === selected ? posted : null);
-  // ↑↓ or j k pick a row, Enter shows its thread.
-  const { cursorId, setCursor, list } = useRowCursor(
-    shown.map((i) => i.key),
-    (id) => (setComposing(false), open(id)),
-  );
-  const onPosted = (channel: { id: string; name: string }, ts: string) => {
-    const item: SlackItem = { key: `p:${channel.id}:${ts}`, kind: "posted", channel: channel.id, threadTs: ts, ts, channelName: channel.name, userName: "", userImage: null, text: "", permalink: "", mention: false, via: null, newReplies: 0, read: true, mentions: [] };
-    setPosted(item);
-    setComposing(false);
-    setSelected(item.key);
-  };
-  /// The row after `item` (else before it) still in the view, to go on to
-  /// (`gone`: the rows that leave with it).
-  const nextAfter = (item: SlackItem, gone = (i: SlackItem) => i.key === item.key) => {
-    const at = shown.findIndex((i) => i.key === item.key);
-    const rest = shown.filter((i) => !gone(i) && inFilter(i));
-    return rest.find((i) => shown.indexOf(i) > at) ?? rest.reverse().find((i) => shown.indexOf(i) < at);
-  };
-  const goOn = (next: SlackItem | undefined) => {
-    setSelected(next?.key ?? null);
-    if (next) setCursor(next.key);
-  };
-  /// The row's mentions read and its replies seen.
-  const markRead = (item: SlackItem) => run(() => Promise.all([...item.mentions.map((m) => api.slackRead(m.channel, m.ts)), api.slackThreadSeen(item.channel, item.threadTs)]));
-  /// Opening a row reads it; it stays in the list until another is opened.
-  /// The row Done or 消す goes on to is shown, not read.
-  const open = (key: string | null) => {
-    setSelected(key);
-    const item = items.find((i) => i.key === key);
-    if (item && !item.read) markRead(item);
-  };
-  /// Done: the row read, off the unread; on to the next row.
-  const done = (item: SlackItem) => {
-    const next = nextAfter(item);
-    markRead(item);
-    goOn(next);
-  };
-  /// The row whose 消す waits for a second press (or its button).
-  const [confirmForget, setConfirmForget] = useState<string | null>(null);
-  /// 消す: the row's mentions wiped from this Mac (and kept away), its thread no longer followed.
-  const forget = (item: SlackItem) => {
-    setConfirmForget(null);
-    const next = nextAfter(item);
-    run(() => Promise.all([...item.mentions.map((m) => api.slackForget(m.channel, m.ts)), api.slackForgetThread(item.channel, item.threadTs)]));
-    goOn(next);
-  };
-  /// Bookmarks a message of the row's thread (its head: the thread), or takes it off.
-  const isBookmarked = (channel: string, ts: string) => slack.bookmarks.some((b) => b.channel === channel && b.ts === ts);
-  const toggleBookmark = (item: SlackItem, m: SlackThreadMessage) =>
-    run(() =>
-      isBookmarked(item.channel, m.ts)
-        ? api.slackUnbookmark(item.channel, m.ts)
-        : api.slackBookmark({ channel: item.channel, ts: m.ts, thread_ts: m.ts === item.threadTs ? null : item.threadTs, channel_name: item.channelName, user_name: m.user_name, user_image: m.user_image, text: slackPlain(m.text), permalink: m.permalink }),
-    );
-  /// Mutes the row's channel in Shosai: its rows leave; on to a row of another channel.
-  const muteChannel = (item: SlackItem) => {
-    const next = nextAfter(item, (i) => i.channel === item.channel);
-    run(() => api.slackMuteChannel(item.channel, true));
-    goOn(next);
-  };
-  /// 既読をすべて消す asks twice: 0 not asked, 1 asked, 2 asked again.
-  const [confirmForgetRead, setConfirmForgetRead] = useState<0 | 1 | 2>(0);
-  const replyRef = useRef<HTMLTextAreaElement>(null);
-  // The open thread's own keys: its message cursor, its todo memo, its mute.
-  const threadKeys = useRef<SlackThreadKeys | null>(null);
-  // The workspace's emoji not had (emoji:read missing, say): shown as names, and said here.
-  useEffect(() => {
-    if (slack.connected) customEmoji().catch(report);
-  }, [slack.connected]); // eslint-disable-line react-hooks/exhaustive-deps
-  const keepWidth = (w: number) => {
-    const next = Math.min(Math.max(w, SLACK_LIST_WIDTH.min), SLACK_LIST_WIDTH.max);
-    setWidth(next);
-    remember(SLACK_LIST_KEY, JSON.stringify(next));
-  };
-  // The page's keys (keymap.ts, "Slack の画面"); j k and Enter are the list's.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement).closest(TYPING) || document.querySelector(".app[data-zone], .sheet-backdrop, [role=dialog]")) return;
-      if (matches(e, "slackFilter")) setFilter((f) => SLACK_FILTERS[(SLACK_FILTERS.indexOf(f) + 1) % SLACK_FILTERS.length]);
-      else if (matches(e, "slackCompose")) setComposing(true);
-      else if (composing && e.key === "Escape") setComposing(false);
-      else if (matches(e, "slackNarrower")) keepWidth(width - SLACK_LIST_WIDTH.step);
-      else if (matches(e, "slackWider")) keepWidth(width + SLACK_LIST_WIDTH.step);
-      else if (!current) return;
-      else if (e.key === "Escape") confirmForget ? setConfirmForget(null) : setSelected(null);
-      else if (matches(e, "slackDone")) done(current);
-      else if (matches(e, "slackForget") && current.kind === "thread") confirmForget === current.key ? forget(current) : setConfirmForget(current.key);
-      else if (matches(e, "slackReply")) replyRef.current?.focus();
-      else if (matches(e, "slackTodo")) onTodo(threadKeys.current?.memo() ?? slackMemo(current));
-      else if (matches(e, "slackOpen")) openLink(current.permalink);
-      else if (matches(e, "slackMute")) threadKeys.current?.mute();
-      else if (matches(e, "slackMuteChannel")) muteChannel(current);
-      else if (matches(e, "slackBookmark")) threadKeys.current?.bookmark();
-      else if (matches(e, "slackReact")) threadKeys.current?.react();
-      else if (matches(e, "slackScrollDown")) threadKeys.current?.move(1);
-      else if (matches(e, "slackScrollUp")) threadKeys.current?.move(-1);
-      else return;
-      e.preventDefault();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  });
-  const resize = (e: React.PointerEvent) => {
-    const startX = e.clientX;
-    const from = width;
-    const move = (ev: PointerEvent) => setWidth(Math.min(Math.max(from + ev.clientX - startX, SLACK_LIST_WIDTH.min), SLACK_LIST_WIDTH.max));
-    const up = (ev: PointerEvent) => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-      keepWidth(from + ev.clientX - startX);
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
-  };
-  return (
-    <>
-      <header className="toolbar">
-        <h1>Slack</h1>
-        {slack.connected && (
-          <div className="segmented" role="group" aria-label="絞り込み" title={`${keyLabel(keyOf("slackFilter"))} で切り替え`}>
-            {SLACK_FILTERS.map((f) => (
-              <button key={f} className={filter === f ? "on" : ""} aria-pressed={filter === f} onClick={() => setFilter(f)}>
-                {SLACK_FILTER_LABEL[f]} {counts[f]}
-              </button>
-            ))}
-          </div>
-        )}
-        <span className="muted">自分とユーザーグループへのメンションと、参加しているスレッドの返信だけ</span>
-        <span className="grow" />
-        {slack.connected && filter === "read" && counts.read > 0 &&
-          (confirmForgetRead === 0 ? (
-            <button className="ghost small" title="既読のメンションをこの Mac から消します（30日たつと自動でも消えます）" onClick={() => setConfirmForgetRead(1)}>
-              既読をすべて消す
-            </button>
-          ) : (
-            <span className="inline-confirm">
-              {confirmForgetRead === 1 ? `既読 ${counts.read} 件を、この Mac から消しますか？` : `元に戻せません。本当に既読 ${counts.read} 件を消しますか？`}
-              <button className="danger small" onClick={() => (confirmForgetRead === 1 ? setConfirmForgetRead(2) : (setConfirmForgetRead(0), run(() => api.slackForgetRead())))}>
-                {confirmForgetRead === 1 ? "消す" : "本当に消す"}
-              </button>
-              <button className="ghost small" onClick={() => setConfirmForgetRead(0)}>
-                やめる
-              </button>
-            </span>
-          ))}
-        {slack.connected && (
-          <button className="small" onClick={() => setComposing(true)}>
-            新しいメッセージ <span className="kbd">{keyLabel(keyOf("slackCompose"))}</span>
-          </button>
-        )}
-        {slack.connected && (
-          <span className="muted slack-live" title={
-              !slack.live
-                ? "設定でアプリのトークン（xapp-…）を入れると、その場で届きます"
-                : slack.last_event_at
-                  ? "Socket Mode でつながっています。投稿されたその場で届きます"
-                  : `Socket Mode でつながっていますが、まだ何も届いていません。Slack アプリの Event Subscriptions に、${SLACK_USER_EVENTS}を足してください`
-            }>
-            <span className={`dot ${slack.live ? "live" : ""}`} /> {slack.live ? `リアルタイム（${slack.last_event_at ? `最後の受信 ${ago(slack.last_event_at)}` : "まだ受信なし"}）` : "1分おきに確認"}
-          </span>
-        )}
-      </header>
-      {!slack.connected ? (
-        <div className="content">
-          <p className="muted empty">Slack とつながっていません。設定で、自分用の Slack アプリのユーザートークン（xoxp-…）を入れてください。</p>
-          <div>
-            <button className="primary" onClick={onSettings}>
-              設定を開く
-            </button>
-          </div>
-        </div>
-      ) : (
-        <div className="content flush slack-page" style={{ gridTemplateColumns: current || composing ? `${width}px 6px minmax(0, 1fr)` : "minmax(0, 1fr)" }}>
-          <div className="slack-list" ref={list}>
-            {slack.error && <p className="error-text pad">Slack から読めませんでした：{slack.error}</p>}
-            {slack.events_quiet && (
-              <p className="error-text pad">
-                リアルタイムでつながっていますが、しばらく何も届いていません。投稿の少ない時間でなければ、Slack アプリの Event Subscriptions の Enable Events が止められていないか確かめてください（Mac が1時間ほど離れていると Slack が止め、メールで知らせてきます。設定で設定用トークンを入れておくと、スリープ中はイベントを外し、止められていてもつなぎ直すときに ON に戻します）。止まっているあいだも、メンションは1分おきの確認で届きます。
-              </p>
-            )}
-            {shown.length === 0 && <p className="muted pad">{SLACK_EMPTY[filter]}</p>}
-            <ul className="rows">
-              {shown.map((i) => (
-                <li key={i.key} data-row={i.key} className={`row slack-row${i.read ? "" : " slack-unread"}${i.key === selected ? " selected" : ""}${i.key === cursorId ? " cursor" : ""}`} onClick={() => (setCursor(i.key), setComposing(false), open(i.key))}>
-                  <SlackAvatar name={i.userName} image={i.userImage} size={32} />
-                  <span className="slack-row-main">
-                    <span className="slack-meta">
-                      <b className="ellipsis">{i.userName}</b>
-                      <span className="ellipsis">#{i.channelName}</span>
-                      {i.via && <span className="tag">@{i.via}</span>}
-                      {i.newReplies > 0 && <span className="tag">新しい返信 {i.newReplies}</span>}
-                      <span className="grow" />
-                      <span className="slack-time">{ago(Number(i.ts))}</span>
-                    </span>
-                    <span className="slack-body">
-                      <SlackLine text={i.text} />
-                    </span>
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </div>
-          {composing && (
-            <>
-              <div className="slack-split" role="separator" aria-orientation="vertical" aria-label="一覧の幅" onPointerDown={resize} />
-              <SlackCompose report={report} onPosted={onPosted} onClose={() => setComposing(false)} />
-            </>
-          )}
-          {current && !composing && (
-            <>
-              <div className="slack-split" role="separator" aria-orientation="vertical" aria-label="一覧の幅" onPointerDown={resize} />
-              <SlackThread
-                key={current.key}
-                item={current}
-                me={slack.user_id}
-                replyRef={replyRef}
-                keysRef={threadKeys}
-                report={report}
-                onLink={openLink}
-                onDone={() => done(current)}
-                confirmingForget={confirmForget === current.key}
-                onForget={() => (confirmForget === current.key ? forget(current) : setConfirmForget(current.key))}
-                onCancelForget={() => setConfirmForget(null)}
-                bookmarked={(ts) => isBookmarked(current.channel, ts)}
-                onBookmark={(m) => toggleBookmark(current, m)}
-                onMuteChannel={() => muteChannel(current)}
-                onTodo={onTodo}
-                onClose={() => setSelected(null)}
-              />
-            </>
-          )}
-        </div>
-      )}
-    </>
-  );
-}
-
-/// A Slack user's picture, or their initial without one.
-function SlackAvatar({ name, image, size }: { name: string; image: string | null | undefined; size: number }) {
-  const [broken, setBroken] = useState(false);
-  const style = { width: size, height: size };
-  if (image && !broken) return <img className="slack-avatar" style={style} src={image} alt="" onError={() => setBroken(true)} />;
-  return (
-    <span className="slack-avatar initial" style={style} aria-hidden>
-      {[...name][0] ?? "?"}
-    </span>
-  );
-}
-
-/// "10:42", or "10/8 10:42" on another day: a Slack message's time.
-function slackTime(ts: string) {
-  const d = new Date(Number(ts) * 1000);
-  const time = d.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
-  return d.toDateString() === new Date().toDateString() ? time : `${d.getMonth() + 1}/${d.getDate()} ${time}`;
-}
-
-/// Slack's markup, formatted (slackText.ts); links open with `onLink`.
-/// The workspace's own emoji (name → picture), asked once a run (again after a failure).
-let slackCustomEmoji: Promise<Record<string, string>> | null = null;
-const customEmoji = () =>
-  (slackCustomEmoji ??= api.slackEmoji().catch((e) => {
-    slackCustomEmoji = null;
-    throw e;
-  }));
-
-/// The workspace's own emoji, once Slack has said them (none until then;
-/// why they could not be had, the Slack page says).
-function useSlackEmoji(): Record<string, string> {
-  const [emoji, setEmoji] = useState<Record<string, string>>({});
-  useEffect(() => void customEmoji().then(setEmoji, () => {}), []);
-  return emoji;
-}
-
-/// A list's line of plain text, its emoji names as emoji.
-function SlackLine({ text }: { text: string }) {
-  const custom = useSlackEmoji();
-  return <>{emojiInline(text).map((p, i) => (p.t === "emoji" ? <SlackEmoji key={i} name={p.name} glyph={p.v} custom={custom} /> : p.t === "text" ? p.v : null))}</>;
-}
-
-/// An emoji by its Slack name: the standard one, the workspace's own picture, or its name.
-function SlackEmoji({ name, glyph, custom }: { name: string; glyph?: string; custom: Record<string, string> }) {
-  if (custom[name]) return <img className="slack-emoji-img" src={custom[name]} alt={`:${name}:`} title={`:${name}:`} />;
-  const shown = glyph ?? nameToEmoji[name];
-  return shown && !shown.startsWith(":") ? <span title={`:${name}:`}>{shown}</span> : <span className="slack-emoji-name">:{name}:</span>;
-}
-
-function SlackText({ text, me, onLink }: { text: string; me?: string; onLink: (url: string) => void }) {
-  const custom = useSlackEmoji();
-  const inline = (pieces: Inline[]): React.ReactNode[] =>
-    pieces.map((p, i) => {
-      switch (p.t) {
-        case "text":
-          return p.v;
-        case "mention":
-          return (
-            <span key={i} className={`slack-mention-chip${p.me ? " me" : ""}`}>
-              @{p.v}
-            </span>
-          );
-        case "channel":
-          return (
-            <span key={i} className="slack-mention-chip">
-              #{p.v}
-            </span>
-          );
-        case "link":
-          return (
-            <a key={i} href={p.url} onClick={(e) => (e.preventDefault(), onLink(p.url))}>
-              {p.label}
-            </a>
-          );
-        case "code":
-          return <code key={i}>{p.v}</code>;
-        case "b":
-          return <b key={i}>{inline(p.c)}</b>;
-        case "i":
-          return <i key={i}>{inline(p.c)}</i>;
-        case "s":
-          return <s key={i}>{inline(p.c)}</s>;
-        case "emoji":
-          return <SlackEmoji key={i} name={p.name} glyph={p.v} custom={custom} />;
-      }
-    });
-  return (
-    <div className="slack-text">
-      {parseSlack(text, me).map((b, i) =>
-        b.t === "pre" ? (
-          <pre key={i}>{b.v}</pre>
-        ) : b.t === "quote" ? (
-          <blockquote key={i}>{inline(b.c)}</blockquote>
-        ) : (
-          <p key={i}>{inline(b.c)}</p>
-        ),
-      )}
-    </div>
-  );
-}
-
-/// A message's reactions: each emoji with how many, the user's own marked,
-/// who gave it on hover; a click gives the user's too, or takes it off, as in Slack.
-function SlackReactions({ reactions, onToggle }: { reactions: SlackThreadMessage["reactions"]; onToggle: (name: string, on: boolean) => void }) {
-  const custom = useSlackEmoji();
-  return (
-    <div className="slack-reactions">
-      {reactions.map((r) => (
-        <button
-          key={r.name}
-          className={`slack-reaction${r.mine ? " mine" : ""}`}
-          title={`:${r.name}: ${r.who.join("、")}${r.count > r.who.length ? ` ほか ${r.count - r.who.length} 人` : ""}（${r.mine ? "クリックで外す" : "クリックで付ける"}）`}
-          onClick={(e) => (e.stopPropagation(), onToggle(r.name, !r.mine))}
-        >
-          <SlackEmoji name={r.name} custom={custom} />
-          <span>{r.count}</span>
-        </button>
-      ))}
-    </div>
-  );
-}
-
-/// What Slack shows under a message: the links it unfurled (a page's
-/// preview, a Slack message's) and bots' attachments.
-function SlackAttachments({ items, me, onLink }: { items: SlackAttachment[]; me?: string; onLink: (url: string) => void }) {
-  const open = (url: string) => (e: React.MouseEvent) => (e.preventDefault(), onLink(url));
-  return (
-    <>
-      {items.map((a, i) => (
-        <div key={i} className="slack-unfurl">
-          <div className="slack-unfurl-main">
-            {a.source && (
-              <div className="slack-unfurl-source">
-                {a.icon && <img src={a.icon} alt="" />}
-                {!a.title && a.link ? (
-                  <a href={a.link} onClick={open(a.link)}>
-                    {a.source}
-                  </a>
-                ) : (
-                  a.source
-                )}
-              </div>
-            )}
-            {a.title &&
-              (a.link ? (
-                <a className="slack-unfurl-title" href={a.link} onClick={open(a.link)}>
-                  {a.title}
-                </a>
-              ) : (
-                <b className="slack-unfurl-title">{a.title}</b>
-              ))}
-            {a.text && <SlackText text={a.text} me={me} onLink={onLink} />}
-            {a.image && <img className="slack-unfurl-image" src={a.image} alt="" />}
-            {a.footer && <div className="slack-unfurl-footer">{a.footer}</div>}
-          </div>
-          {a.thumb && !a.image && <img className="slack-unfurl-thumb" src={a.thumb} alt="" />}
-        </div>
-      ))}
-    </>
-  );
-}
-
-/// Pictures of messages, read once a run (files.slack.com wants the token): their object URLs by address.
-/// ponytail: kept for the whole run; drop the oldest if memory grows.
-const slackPictures = new Map<string, Promise<string>>();
-const slackPicture = (url: string) => {
-  let p = slackPictures.get(url);
-  if (!p) {
-    p = api.slackFile(url).then((data) => URL.createObjectURL(new Blob([data])));
-    p.catch(() => slackPictures.delete(url));
-    slackPictures.set(url, p);
-  }
-  return p;
-};
-
-function SlackPicture({ url, name }: { url: string; name: string }) {
-  const [src, setSrc] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => void slackPicture(url).then(setSrc, (e) => setError(String(e))), [url]);
-  if (error) return <span className="slack-file muted">🖼 {name}：{error}</span>;
-  return src ? <img className="slack-picture" src={src} alt={name} title={name} /> : <span className="slack-picture loading" aria-label={`${name} を読んでいます`} />;
-}
-
-/// A message's files: pictures shown, the others by name (a click opens them in Slack).
-function SlackFiles({ files, onLink }: { files: SlackFile[]; onLink: (url: string) => void }) {
-  return (
-    <div className="slack-files">
-      {files.map((f, i) =>
-        f.image ? (
-          <SlackPicture key={i} url={f.image} name={f.name} />
-        ) : (
-          <a key={i} className="slack-file" href={f.permalink ?? undefined} onClick={(e) => (e.preventDefault(), f.permalink && onLink(f.permalink))}>
-            📎 {f.name}
-          </a>
-        ),
-      )}
-    </div>
-  );
-}
-
-/// Picks an emoji by its name to react with (↑↓ or ⌃N ⌃P, Enter or Tab); Esc or leaving it gives up.
-function SlackEmojiPicker({ onPick, onClose }: { onPick: (name: string) => void; onClose: () => void }) {
-  const custom = useSlackEmoji();
-  const [query, setQuery] = useState("");
-  const [active, setActive] = useState(0);
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => ref.current?.scrollIntoView({ block: "nearest" }), [query]);
-  const names = query ? emojiChoices(query, Object.keys(custom), SLACK_SUGGESTIONS) : [];
-  return (
-    <div className="slack-react-pick" ref={ref} onClick={(e) => e.stopPropagation()}>
-      <input
-        autoFocus
-        value={query}
-        placeholder="リアクション（絵文字の名前、Enter で付ける、Esc でやめる）"
-        aria-label="リアクションの絵文字"
-        onChange={(e) => (setQuery(e.target.value.replace(/[:：]/g, "")), setActive(0))}
-        onBlur={onClose}
-        onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-          const step = e.key === "ArrowDown" || (e.ctrlKey && e.key === "n") ? 1 : e.key === "ArrowUp" || (e.ctrlKey && e.key === "p") ? -1 : 0;
-          if (step && names.length) setActive((a) => (a + step + names.length) % names.length);
-          else if ((e.key === "Enter" || e.key === "Tab") && names[active]) onPick(names[active]);
-          else if (e.key === "Escape") onClose();
-          else return;
-          e.preventDefault();
-          e.stopPropagation();
-        }}
-      />
-      {names.length > 0 && (
-        <ul className="slack-suggest" role="listbox" aria-label="絵文字の候補">
-          {names.map((name, i) => (
-            <li key={name} role="option" aria-selected={i === active} className={i === active ? "on" : ""} onMouseDown={(e) => (e.preventDefault(), onPick(name))}>
-              <span className="slack-suggest-emoji">
-                <SlackEmoji name={name} custom={custom} />
-              </span>
-              <b>:{name}:</b>
-              {custom[name] && <span className="muted ellipsis">このワークスペースの絵文字</span>}
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
-
-/// A Slack channel's or message's address, opened in the Slack app rather than the pane.
-const SLACK_PERMALINK = /^https:\/\/[^/]+\.slack\.com\/archives\//;
-/// Messages from one person within this many seconds read as one.
-const SLACK_GROUP_SECS = 300;
-/// Mention suggestions shown at once.
-const SLACK_SUGGESTIONS = 8;
-/// The people and groups to mention, asked once a run.
-let slackDirectory: Promise<SlackMentionable[]> | null = null;
-/// The `@…` being written just before the caret.
-const MENTION_TYPED = /(?:^|[\s　])[@＠]([^\s@＠　]*)$/;
-
-/// A Slack row's thread (a message not in one, alone), the message itself
-/// marked: read again as the thread moves (Socket Mode), and answered from
-/// here (#30) with mentions suggested after "@".
-/// What the Slack page's keys do in the open thread.
-interface SlackThreadKeys {
-  /// Moves the message cursor (⇧J ⇧K).
-  move: (step: number) => void;
-  /// 「Todo にする」's memo for the message the cursor is on.
-  memo: () => string | null;
-  mute: () => void;
-  /// Bookmarks the message picked, or takes it off.
-  bookmark: () => void;
-  /// Picks an emoji to react to the message picked with.
-  react: () => void;
-}
-
-function SlackThread({ item, me, replyRef, keysRef, report, onLink, onDone, confirmingForget, onForget, onCancelForget, bookmarked, onBookmark, onMuteChannel, onTodo, onClose }: {
-  item: SlackItem;
-  me: string | null;
-  /// The reply box, for the page's r.
-  replyRef: React.RefObject<HTMLTextAreaElement | null>;
-  /// Set to this thread's keys, for the page.
-  keysRef: React.RefObject<SlackThreadKeys | null>;
-  report: (e: unknown) => void;
-  onLink: (url: string) => void;
-  onDone: () => void;
-  /// 消す waits for a second press.
-  confirmingForget: boolean;
-  /// 消す (a mention from this Mac, a thread from those followed): asks first.
-  onForget: () => void;
-  onCancelForget: () => void;
-  bookmarked: (ts: string) => boolean;
-  /// Bookmarks a message, or takes it off.
-  onBookmark: (m: SlackThreadMessage) => void;
-  /// Mutes its channel in Shosai.
-  onMuteChannel: () => void;
-  /// 「Todo にする」 with the memo of the message picked in the thread.
-  onTodo: (memo: string) => void;
-  /// Closes the thread (Esc too); the list takes the width.
-  onClose: () => void;
-}) {
-  const [thread, setThread] = useState<SlackThreadMessage[] | null>(null);
-  const [muted, setMuted] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // The message picked (⇧J ⇧K or a click): what 「Todo にする」 takes. The row's message at first.
-  const [picked, setPicked] = useState<string>(item.ts);
-  // The message an emoji is being picked for (the page's key), to react with.
-  const [reacting, setReacting] = useState<string | null>(null);
-  const body = useRef<HTMLDivElement>(null);
-  const { channel, threadTs } = item;
-  const read = useCallback(() => {
-    api.slackThread(channel, threadTs).then(
-      (t) => {
-        setThread(t.messages);
-        setMuted(t.muted);
-        setError(null);
-      },
-      (e) => setError(String(e)),
-    );
-  }, [channel, threadTs]);
-  useEffect(read, [read]);
-  useEffect(() => {
-    const off = listen<{ channel: string; thread_ts: string }>(SLACK_POSTED_EVENT, ({ payload }) => {
-      if (payload.channel === channel && payload.thread_ts === threadTs) read();
-    });
-    return () => void off.then((f) => f());
-  }, [channel, threadTs, read]);
-  const showPicked = (ts: string) => body.current?.querySelector(`[data-ts="${CSS.escape(ts)}"]`)?.scrollIntoView({ block: "nearest" });
-  // Read (or read again), the thread shows the message picked (the last when it is not there).
-  useEffect(() => {
-    if (!thread?.length) return;
-    const ts = thread.some((t) => t.ts === picked) ? picked : thread[thread.length - 1].ts;
-    setPicked(ts);
-    requestAnimationFrame(() => showPicked(ts));
-  }, [thread]); // eslint-disable-line react-hooks/exhaustive-deps
-  const toggleMute = () => api.slackMuteThread(channel, threadTs, !muted).then(() => setMuted(!muted), report);
-  const pickedMessage = thread?.find((t) => t.ts === picked) ?? null;
-  const memo = () => (pickedMessage ? `Slack #${item.channelName} の ${pickedMessage.user_name}さんから:\n${slackPlain(pickedMessage.text)}\n\n${pickedMessage.permalink}` : null);
-  keysRef.current = {
-    move: (step) => {
-      if (!thread?.length) return;
-      const at = Math.max(thread.findIndex((t) => t.ts === picked), 0);
-      const ts = thread[Math.min(Math.max(at + step, 0), thread.length - 1)].ts;
-      setPicked(ts);
-      showPicked(ts);
-    },
-    memo,
-    mute: toggleMute,
-    bookmark: () => pickedMessage && onBookmark(pickedMessage),
-    react: () => pickedMessage && setReacting(pickedMessage.ts),
-  };
-  const react = (ts: string, name: string, on: boolean) => api.slackReact(channel, ts, name, on).then(read, report);
-  const replies = item.newReplies > 0 ? `新しい返信 ${item.newReplies} 件` : "";
-  const title =
-    item.kind === "posted" ? "送ったメッセージ" : [item.mention ? (item.via ? `@${item.via} へのメンション` : "あなたへのメンション") : "", replies].filter(Boolean).join("・") || "スレッド";
-  return (
-    <section className="slack-thread" aria-label="スレッド">
-      <div className="slack-thread-head">
-        <span className="grow ellipsis">
-          <b>#{item.channelName}</b> <span className="muted">· {title}</span>
-        </span>
-        {confirmingForget ? (
-          // While 消す asks, it stands alone: the header has no room beside the rest.
-          <span className="inline-confirm">
-            このスレッドのメンションを、この Mac から消しますか？
-            <button className="danger small" onClick={onForget}>
-              消す <span className="kbd">{keyLabel(keyOf("slackForget"))}</span>
-            </button>
-            <button className="ghost small" onClick={onCancelForget}>
-              やめる <span className="kbd">Esc</span>
-            </button>
-          </span>
-        ) : (
-          <>
-          {!item.read && (
-            <button className="small" title="このスレッドのメンションと返信を既読にして、一覧から消して次へ" onClick={onDone}>
-              Done <span className="kbd">{keyLabel(keyOf("slackDone"))}</span>
-            </button>
-          )}
-          <button className="ghost small" title="選んでいるメッセージ（⇧J ⇧K で選ぶ）から Todo を作ります" onClick={() => onTodo(memo() ?? slackMemo(item))}>
-            Todo にする <span className="kbd">{keyLabel(keyOf("slackTodo"))}</span>
-          </button>
-          {item.kind === "thread" && (
-            <button className="ghost small" title="このスレッドのメンションをこの Mac から消し（また見つかっても出しません）、スレッドを追うのもやめます。押すと確認します" onClick={onForget}>
-              消す <span className="kbd">{keyLabel(keyOf("slackForget"))}</span>
-            </button>
-          )}
-          {pickedMessage && (
-            <button className="ghost small" title="選んでいるメッセージ（⇧J ⇧K で選ぶ）をブックマークします。スレッドの先頭ならスレッドを" onClick={() => onBookmark(pickedMessage)}>
-              {bookmarked(pickedMessage.ts) ? "ブックマークを外す" : "ブックマーク"} <span className="kbd">{keyLabel(keyOf("slackBookmark"))}</span>
-            </button>
-          )}
-          <button className="ghost small" title="このスレッドの新しい返信を、未読に数えない（メンションは届きます）" onClick={toggleMute}>
-            {muted ? "返信をまた数える" : "返信を数えない"} <span className="kbd">{keyLabel(keyOf("slackMute"))}</span>
-          </button>
-          <button className="ghost small" title="このチャンネルを Shosai でミュートします（メンションも返信も届かなくなります。解除は設定の Slack から）" onClick={onMuteChannel}>
-            チャンネルをミュート <span className="kbd">{keyLabel(keyOf("slackMuteChannel"))}</span>
-          </button>
-          {item.permalink && (
-            <button className="ghost small" onClick={() => onLink(item.permalink)}>
-              Slack で開く <span className="kbd">{keyLabel(keyOf("slackOpen"))}</span>
-            </button>
-          )}
-          </>
-        )}
-        <button className="ghost icon" aria-label="スレッドを閉じる（Esc）" title="スレッドを閉じる（Esc）" onClick={onClose}>
-          <Icon name="close" size={13} />
-        </button>
-      </div>
-      <div className="slack-thread-body" ref={body}>
-        {error && <p className="error-text pad">スレッドを読めませんでした：{error}</p>}
-        {!thread && !error && <p className="muted pad">読んでいます…</p>}
-        {thread?.map((t, i) => {
-          const prev = thread[i - 1];
-          const joined = i > 1 && prev && prev.user_name === t.user_name && Number(t.ts) - Number(prev.ts) < SLACK_GROUP_SECS;
-          return (
-            <div key={t.ts}>
-              {i === 1 && <div className="slack-replies">{thread.length - 1} 件の返信</div>}
-              <div data-ts={t.ts} className={`slack-msg${joined ? " joined" : ""}${t.ts === item.ts ? " this" : ""}${t.ts === picked ? " picked" : ""}`} onClick={() => setPicked(t.ts)}>
-                {joined ? <span className="slack-avatar-space slack-time">{slackTime(t.ts).slice(-5)}</span> : <SlackAvatar name={t.user_name} image={t.user_image} size={36} />}
-                <div className="slack-msg-main">
-                  {!joined && (
-                    <div className="slack-msg-head">
-                      <b className={t.mine ? "slack-me" : ""}>{t.user_name}</b>
-                      <span className="slack-time">{slackTime(t.ts)}</span>
-                    </div>
-                  )}
-                  <SlackText text={t.text} me={me ?? undefined} onLink={onLink} />
-                  {t.files.length > 0 && <SlackFiles files={t.files} onLink={onLink} />}
-                  {t.attachments.length > 0 && <SlackAttachments items={t.attachments} me={me ?? undefined} onLink={onLink} />}
-                  {t.reactions.length > 0 && <SlackReactions reactions={t.reactions} onToggle={(name, on) => react(t.ts, name, on)} />}
-                  {reacting === t.ts && (
-                    <SlackEmojiPicker
-                      onPick={(name) => {
-                        setReacting(null);
-                        react(t.ts, name, true);
-                      }}
-                      onClose={() => setReacting(null)}
-                    />
-                  )}
-                </div>
-              </div>
-            </div>
-          );
-        })}
-      </div>
-      <SlackComposer
-        boxRef={replyRef}
-        label="スレッドに返信"
-        placeholder={`スレッドに返信（${keyLabel(keyOf("slackReply"))} でここへ、@ でメンション、⌘Enter で送る、Esc で一覧へ）`}
-        sendLabel="返信する"
-        near={thread?.map((t) => t.user_name) ?? []}
-        report={report}
-        onSend={(text, files) => api.slackReply(channel, threadTs, text, files).then(read)}
-      />
-    </section>
-  );
-}
-
-/// A suggestion of a Slack message box: someone to mention, or an emoji.
-interface Suggestion {
-  key: string;
-  name: string;
-  /// What goes in the box.
-  insert: string;
-  /// How Slack writes a mention, sent in its place.
-  token?: string;
-  image?: string | null;
-  /// The emoji's name, for an emoji.
-  emoji?: string;
-  note: string;
-}
-/// The `:emoji` being written just before the caret (two letters or more, so a time is not one).
-const EMOJI_TYPED = /(?:^|[\s　(（])[:：]([a-z0-9_+'-]{2,})$/;
-
-/// A file's bytes in base64, to give the app.
-const base64Of = (file: File) =>
-  new Promise<string>((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => resolve(String(r.result).slice(String(r.result).indexOf(",") + 1));
-    r.onerror = () => reject(r.error);
-    r.readAsDataURL(file);
-  });
-
-/// A Slack message box: "@" (or "＠") suggests people and user groups, ":"
-/// emoji (↑↓ or ⌃N ⌃P, Enter or Tab to pick); mentions are written as
-/// Slack writes them when sent with ⌘Enter; Esc leaves it. Pictures pasted
-/// (or files picked with 添付) go in the same message.
-function SlackComposer({ boxRef, label, placeholder, sendLabel, near, disabled, report, onSend }: {
-  boxRef: React.RefObject<HTMLTextAreaElement | null>;
-  label: string;
-  placeholder: string;
-  sendLabel: string;
-  /// Names suggested first (the thread's people).
-  near: string[];
-  disabled?: boolean;
-  report: (e: unknown) => void;
-  /// Sends the text, its mentions written as Slack writes them, and the files.
-  onSend: (text: string, files: SlackUpload[]) => Promise<unknown>;
-}) {
-  const [text, setText] = useState("");
-  const [sending, setSending] = useState(false);
-  // The files to send, each with its preview's object URL.
-  const [files, setFiles] = useState<{ file: File; url: string }[]>([]);
-  const fileInput = useRef<HTMLInputElement>(null);
-  const attach = (list: File[]) => setFiles((had) => [...had, ...list.map((file) => ({ file, url: URL.createObjectURL(file) }))]);
-  const detach = (url: string) => {
-    URL.revokeObjectURL(url);
-    setFiles((had) => had.filter((f) => f.url !== url));
-  };
-  const [people, setPeople] = useState<SlackMentionable[]>([]);
-  const custom = useSlackEmoji();
-  // What is being written after "@" (a mention) or ":" (an emoji), and where it starts.
-  const [typed, setTyped] = useState<{ kind: "mention" | "emoji"; query: string; from: number } | null>(null);
-  const [active, setActive] = useState(0);
-  // The mentions picked: their name → how Slack writes them.
-  const picked = useRef(new Map<string, string>());
-  const nearby = new Set(near);
-  const q = typed?.query.toLowerCase() ?? "";
-  const candidates: Suggestion[] = !typed
-    ? []
-    : typed.kind === "emoji"
-      ? emojiChoices(q, Object.keys(custom), SLACK_SUGGESTIONS).map((name) => ({ key: `e:${name}`, name, insert: `:${name}:`, emoji: name, note: custom[name] ? "このワークスペースの絵文字" : "" }))
-      : people
-          .map((p) => {
-            const names = [p.name, ...p.also].map((n) => n.toLowerCase());
-            const rank = !q ? 1 : names.some((n) => n.startsWith(q)) ? 0 : names.some((n) => n.includes(q)) ? 1 : 2;
-            return { p, rank: rank - (nearby.has(p.name) ? 0.5 : 0) };
-          })
-          .filter((c) => c.rank < 2)
-          .sort((a, b) => a.rank - b.rank)
-          .slice(0, SLACK_SUGGESTIONS)
-          .map(({ p }) => ({ key: p.token, name: p.name, insert: `@${p.name}`, token: p.token, image: p.image, note: p.token.startsWith("<!subteam") ? "ユーザーグループ" : p.also.join(" · ") }));
-  const watchTyping = (value: string, caret: number) => {
-    const before = value.slice(0, caret);
-    const mention = MENTION_TYPED.exec(before);
-    const emoji = EMOJI_TYPED.exec(before);
-    const m = mention ?? emoji;
-    setTyped(m ? { kind: mention ? "mention" : "emoji", query: m[1], from: caret - m[1].length - 1 } : null);
-    setActive(0);
-    if (mention && !slackDirectory) slackDirectory = api.slackDirectory();
-    if (mention) slackDirectory?.then(setPeople, (e) => ((slackDirectory = null), report(e)));
-  };
-  const pick = (c: Suggestion) => {
-    const box = boxRef.current;
-    if (!typed || !box) return;
-    const caret = box.selectionStart;
-    if (c.token) picked.current.set(c.name, c.token);
-    setText(`${text.slice(0, typed.from)}${c.insert} ${text.slice(caret)}`);
-    setTyped(null);
-    const at = typed.from + c.insert.length + 1;
-    requestAnimationFrame(() => box.setSelectionRange(at, at));
-  };
-  const withMentions = (value: string) =>
-    [...picked.current.entries()].sort((a, b) => b[0].length - a[0].length).reduce((t, [name, token]) => t.split(`@${name}`).join(token), value);
-  const empty = !text.trim() && files.length === 0;
-  const send = () => {
-    if (empty || sending || disabled) return;
-    setSending(true);
-    Promise.all(files.map(({ file }) => base64Of(file).then((data) => ({ name: file.name, data }))))
-      .then((uploads) => onSend(withMentions(text), uploads))
-      .then(() => {
-        setText("");
-        picked.current.clear();
-        files.forEach((f) => URL.revokeObjectURL(f.url));
-        setFiles([]);
-      }, report)
-      .finally(() => setSending(false));
-  };
-  return (
-    <div className="slack-reply">
-      {candidates.length > 0 && (
-        <ul className="slack-suggest" role="listbox" aria-label={typed?.kind === "emoji" ? "絵文字の候補" : "メンションの候補"}>
-          {candidates.map((c, i) => (
-            <li key={c.key} role="option" aria-selected={i === active} className={i === active ? "on" : ""} onMouseDown={(e) => (e.preventDefault(), pick(c))}>
-              {c.emoji ? (
-                <span className="slack-suggest-emoji">
-                  <SlackEmoji name={c.emoji} custom={custom} />
-                </span>
-              ) : (
-                <SlackAvatar name={c.name} image={c.image ?? null} size={20} />
-              )}
-              <b>{c.emoji ? `:${c.name}:` : c.name}</b>
-              <span className="muted ellipsis">{c.note}</span>
-            </li>
-          ))}
-        </ul>
-      )}
-      {files.length > 0 && (
-        <div className="slack-attached">
-          {files.map((f) => (
-            <span key={f.url} className="slack-attached-item" title={f.file.name}>
-              {f.file.type.startsWith("image/") ? <img src={f.url} alt={f.file.name} /> : <span className="ellipsis">📎 {f.file.name}</span>}
-              <button className="ghost icon" aria-label={`${f.file.name} を外す`} onClick={() => detach(f.url)}>
-                <Icon name="close" size={11} />
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
-      <textarea
-        ref={boxRef}
-        rows={2}
-        value={text}
-        placeholder={placeholder}
-        aria-label={label}
-        onPaste={(e) => {
-          // A picture copied alone (a screenshot); text copied with a picture of it (a sheet's cells) stays text.
-          const pasted = [...e.clipboardData.files];
-          if (pasted.length === 0 || e.clipboardData.types.includes("text/plain")) return;
-          e.preventDefault();
-          attach(pasted);
-        }}
-        onChange={(e) => {
-          setText(e.target.value);
-          watchTyping(e.target.value, e.target.selectionStart);
-        }}
-        onKeyDown={(e) => {
-          const composing = e.nativeEvent.isComposing || e.keyCode === 229;
-          if (candidates.length > 0 && !composing) {
-            const step = e.key === "ArrowDown" || (e.ctrlKey && e.key === "n") ? 1 : e.key === "ArrowUp" || (e.ctrlKey && e.key === "p") ? -1 : 0;
-            if (step) {
-              e.preventDefault();
-              setActive((a) => (a + step + candidates.length) % candidates.length);
-              return;
-            }
-            if ((e.key === "Enter" && !e.metaKey) || e.key === "Tab") {
-              e.preventDefault();
-              pick(candidates[active]);
-              return;
-            }
-            if (e.key === "Escape") {
-              e.preventDefault();
-              e.stopPropagation();
-              setTyped(null);
-              return;
-            }
-          }
-          if (e.key === "Enter" && e.metaKey && !composing) {
-            e.preventDefault();
-            send();
-          } else if (e.key === "Escape" && !composing) {
-            e.preventDefault();
-            e.stopPropagation();
-            e.currentTarget.blur();
-          }
-        }}
-      />
-      <input ref={fileInput} type="file" multiple hidden onChange={(e) => (attach([...(e.target.files ?? [])]), (e.target.value = ""))} />
-      <button className="ghost small" title="画像やファイルを添える（画像は貼り付けでも添えられます）" disabled={sending || disabled} onClick={() => fileInput.current?.click()}>
-        添付
-      </button>
-      <button className="primary small" disabled={empty || sending || disabled} onClick={send}>
-        {sending ? "送っています…" : sendLabel} <span className="kbd">⌘↵</span>
-      </button>
-    </div>
-  );
-}
-
-/// A new message in a channel the user is in: pick the channel (type to
-/// narrow, ↑↓ and Enter), write, ⌘Enter. The message's thread opens once sent.
-function SlackCompose({ report, onPosted, onClose }: {
-  report: (e: unknown) => void;
-  onPosted: (channel: { id: string; name: string }, ts: string) => void;
-  onClose: () => void;
-}) {
-  const [channels, setChannels] = useState<SlackChannel[] | null>(null);
-  const [query, setQuery] = useState("");
-  const [active, setActive] = useState(0);
-  const [to, setTo] = useState<SlackChannel | null>(null);
-  const queryRef = useRef<HTMLInputElement>(null);
-  const boxRef = useRef<HTMLTextAreaElement>(null);
-  useEffect(() => {
-    api.slackChannels().then((c) => setChannels(c.sort((a, b) => a.name.localeCompare(b.name))), report);
-    queryRef.current?.focus();
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  const q = query.trim().replace(/^#/, "").toLowerCase();
-  const matching = (channels ?? []).filter((c) => !q || c.name.toLowerCase().includes(q)).sort((a, b) => Number(!a.name.toLowerCase().startsWith(q)) - Number(!b.name.toLowerCase().startsWith(q))).slice(0, SLACK_CHANNELS_SHOWN);
-  const choose = (c: SlackChannel) => {
-    setTo(c);
-    setQuery("");
-    requestAnimationFrame(() => boxRef.current?.focus());
-  };
-  return (
-    <section className="slack-thread" aria-label="新しいメッセージ">
-      <div className="slack-thread-head">
-        <b className="grow">新しいメッセージ</b>
-        <button className="ghost icon" aria-label="閉じる（Esc）" title="閉じる（Esc）" onClick={onClose}>
-          <Icon name="close" size={13} />
-        </button>
-      </div>
-      <div className="slack-thread-body slack-compose">
-        {to ? (
-          <div className="slack-compose-to">
-            <span className="muted">送り先</span>
-            <span className="tag">
-              {to.private ? "🔒" : "#"}
-              {to.name}
-            </span>
-            <button className="ghost small" onClick={() => (setTo(null), requestAnimationFrame(() => queryRef.current?.focus()))}>
-              変える
-            </button>
-          </div>
-        ) : (
-          <>
-            <input
-              ref={queryRef}
-              value={query}
-              placeholder="チャンネルを探す（入っているチャンネルだけ）"
-              aria-label="送り先のチャンネル"
-              onChange={(e) => (setQuery(e.target.value), setActive(0))}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                const step = e.key === "ArrowDown" || (e.ctrlKey && e.key === "n") ? 1 : e.key === "ArrowUp" || (e.ctrlKey && e.key === "p") ? -1 : 0;
-                if (step && matching.length > 0) {
-                  e.preventDefault();
-                  setActive((a) => (a + step + matching.length) % matching.length);
-                } else if (e.key === "Enter" && matching[active]) {
-                  e.preventDefault();
-                  choose(matching[active]);
-                } else if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onClose();
-                }
-              }}
-            />
-            {!channels && <p className="muted pad">チャンネルを読んでいます…</p>}
-            <ul className="slack-channel-list" role="listbox" aria-label="チャンネル">
-              {matching.map((c, i) => (
-                <li key={c.id} role="option" aria-selected={i === active} className={i === active ? "on" : ""} onMouseDown={(e) => (e.preventDefault(), choose(c))}>
-                  <span className="muted">{c.private ? "🔒" : "#"}</span>
-                  {c.name}
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
-      </div>
-      <SlackComposer
-        boxRef={boxRef}
-        label="メッセージ"
-        placeholder={to ? `#${to.name} に送る（@ でメンション、⌘Enter で送る）` : "先に送り先のチャンネルを選んでください"}
-        sendLabel="送る"
-        near={[]}
-        disabled={!to}
-        report={report}
-        onSend={(text, files) => (to ? api.slackPost(to.id, text, files).then((ts) => (ts ? onPosted(to, ts) : onClose())) : Promise.resolve())}
-      />
-    </section>
-  );
-}
-/// Channels the new message's picker shows at once.
-const SLACK_CHANNELS_SHOWN = 12;
-
-/// The settings' Slack: the user's token, given to the app (kept in the
-/// Keychain) or let go.
-function SlackSettings({ report }: { report: (e: unknown) => void }) {
-  // undefined while asked; null without a token.
-  const [account, setAccount] = useState<SlackAccount | null | undefined>(undefined);
-  const [token, setToken] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [letGo, setLetGo] = useState(false);
-  useEffect(() => {
-    api.slackAccount().then(setAccount, (e) => {
-      setAccount(null);
-      report(e);
-    });
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  const connect = () => {
-    if (!token.trim() || busy) return;
-    setBusy(true);
-    api
-      .slackConnect(token)
-      .then((a) => {
-        setAccount(a);
-        setToken("");
-      }, report)
-      .finally(() => setBusy(false));
-  };
-  return (
-    <section>
-      <h3>Slack</h3>
-      {account === undefined && <p className="muted">確かめています…</p>}
-      {account && (
-        <div className="setting-row">
-          <span className="grow">
-            <span className="mono">{account.team_url}</span> に、自分のアカウント（<span className="mono">{account.user_id}</span>）でつながっています
-          </span>
-          {letGo ? (
-            <span className="inline-confirm">
-              トークンを Keychain から消し、読んだ印も忘れますか？
-              <button className="danger small" onClick={() => api.slackDisconnect().then(() => (setAccount(null), setLetGo(false)), report)}>
-                外す
-              </button>
-              <button className="ghost small" onClick={() => setLetGo(false)}>
-                やめる
-              </button>
-            </span>
-          ) : (
-            <button className="ghost small" onClick={() => setLetGo(true)}>
-              外す
-            </button>
-          )}
-        </div>
-      )}
-      {account && <p className="muted">既読のメンションは、投稿から30日たつとこの Mac から消えます（Slack の画面の「消す」や「既読をすべて消す」で先に消すこともできます）。</p>}
-      {account && <SlackRealtime realtime={account.realtime} report={report} onChange={(realtime) => setAccount({ ...account, realtime })} />}
-      {account?.realtime && <SlackKeepEvents config={account.config} report={report} onChange={(config) => setAccount({ ...account, config })} />}
-      {account && <SlackMutedChannels report={report} />}
-      {account === null && (
-        <>
-          <p className="muted">自分用の Slack アプリのユーザートークン（xoxp-…）を入れると、自分とユーザーグループへのメンションが Slack の画面に並びます。トークンは Keychain に置きます。</p>
-          <div className="setting-row">
-            <input
-              type="password"
-              className="grow"
-              value={token}
-              placeholder="xoxp-…"
-              aria-label="Slack のユーザートークン"
-              autoComplete="off"
-              onChange={(e) => setToken(e.target.value)}
-              onKeyDown={(e) => isEnter(e) && connect()}
-            />
-            <button className="primary small" disabled={!token.trim() || busy} onClick={connect}>
-              {busy ? "確かめています…" : "つなぐ"}
-            </button>
-          </div>
-        </>
-      )}
-    </section>
-  );
-}
-
-/// The settings' channels muted in Shosai (⇧M on the Slack page), to unmute.
-function SlackMutedChannels({ report }: { report: (e: unknown) => void }) {
-  const [muted, setMuted] = useState<MutedChannel[]>([]);
-  const load = () => void api.slackMutedChannels().then(setMuted, report);
-  useEffect(load, []); // eslint-disable-line react-hooks/exhaustive-deps
-  if (muted.length === 0) return null;
-  return (
-    <>
-      <p className="muted">Shosai でミュートしたチャンネル（Slack の画面の {keyLabel(keyOf("slackMuteChannel"))}）。メンションも返信も届きません。Slack 本体のミュートは、ユーザートークンでは読めないので効きません。</p>
-      {muted.map((c) => (
-        <div className="setting-row" key={c.channel}>
-          <span className="grow">#{c.name}</span>
-          <button className="ghost small" onClick={() => api.slackMuteChannel(c.channel, false).then(load, report)}>
-            解除
-          </button>
-        </div>
-      ))}
-    </>
-  );
-}
-
-/// What Socket Mode needs subscribed for messages to come (a bot event comes
-/// only from channels the bot is in).
-const SLACK_USER_EVENTS = "「Subscribe to events on behalf of users」の message.channels と message.groups（ユーザートークンに channels:history と groups:history）";
-
-/// The settings' Slack in real time: the app's token (`xapp-…`) for Socket Mode.
-function SlackRealtime({ realtime, report, onChange }: { realtime: boolean; report: (e: unknown) => void; onChange: (realtime: boolean) => void }) {
-  const [token, setToken] = useState("");
-  const [busy, setBusy] = useState(false);
-  const save = () => {
-    if (!token.trim() || busy) return;
-    setBusy(true);
-    api
-      .slackSetAppToken(token)
-      .then(() => {
-        onChange(true);
-        setToken("");
-      }, report)
-      .finally(() => setBusy(false));
-  };
-  if (realtime) {
-    return (
-      <div className="setting-row">
-        <span className="grow">リアルタイム（Socket Mode）：アプリのトークンを Keychain に置いています</span>
-        <button className="ghost small" onClick={() => api.slackForgetAppToken().then(() => onChange(false), report)}>
-          やめる
-        </button>
-      </div>
-    );
-  }
-  return (
-    <>
-      <p className="muted">アプリのトークン（xapp-…、connections:write）を入れると、Socket Mode で投稿されたその場でメンションが届きます（Slack アプリの Event Subscriptions に、{SLACK_USER_EVENTS}が要ります）。入れても入れなくても、1分おきにも確かめます。</p>
-      <div className="setting-row">
-        <input
-          type="password"
-          className="grow"
-          value={token}
-          placeholder="xapp-…"
-          aria-label="Slack アプリのトークン"
-          autoComplete="off"
-          onChange={(e) => setToken(e.target.value)}
-          onKeyDown={(e) => isEnter(e) && save()}
-        />
-        <button className="primary small" disabled={!token.trim() || busy} onClick={save}>
-          {busy ? "確かめています…" : "リアルタイムにする"}
-        </button>
-      </div>
-    </>
-  );
-}
-
-/// The settings' configuration token (its refresh token, `xoxe-…`): the app's
-/// events are taken out while the Mac sleeps, and put back as it wakes.
-function SlackKeepEvents({ config, report, onChange }: { config: boolean; report: (e: unknown) => void; onChange: (config: boolean) => void }) {
-  const [token, setToken] = useState("");
-  const [busy, setBusy] = useState(false);
-  const save = () => {
-    if (!token.trim() || busy) return;
-    setBusy(true);
-    api
-      .slackSetConfigToken(token)
-      .then(() => {
-        onChange(true);
-        setToken("");
-      }, report)
-      .finally(() => setBusy(false));
-  };
-  if (config) {
-    return (
-      <div className="setting-row">
-        <span className="grow">スリープ中は Slack のイベントを外し、戻ったら付け直します（設定用トークンを Keychain に置いています）</span>
-        <button className="ghost small" onClick={() => api.slackForgetConfigToken().then(() => onChange(false), report)}>
-          やめる
-        </button>
-      </div>
-    );
-  }
-  return (
-    <>
-      <p className="muted">
-        Mac が1時間ほどスリープしていると、Slack はアプリのイベントを止めます（Enable Events が OFF になり、メールが届きます）。設定用トークンを入れると、スリープの前にイベントを外し、戻ったら付け直します。止められていたときも、つなぎ直すときに ON に戻します。api.slack.com/apps の一番下の「Your App Configuration Tokens」で Generate Token を押し、出てきた Refresh Token（xoxe-1-…）を入れてください。Keychain に置き、12時間ごとに取り直します。
-      </p>
-      <div className="setting-row">
-        <input
-          type="password"
-          className="grow"
-          value={token}
-          placeholder="xoxe-1-…"
-          aria-label="Slack の設定用トークン（Refresh Token）"
-          autoComplete="off"
-          onChange={(e) => setToken(e.target.value)}
-          onKeyDown={(e) => isEnter(e) && save()}
-        />
-        <button className="primary small" disabled={!token.trim() || busy} onClick={save}>
-          {busy ? "確かめています…" : "止められないようにする"}
-        </button>
-      </div>
-    </>
-  );
-}
-
 /// A page's filter by place (a repository, a group, or none).
 function PlaceFilter({ places, value, onChange }: { places: string[]; value: string | null; onChange: (place: string | null) => void }) {
   if (places.length < 2 && value === null) return null;
@@ -4892,15 +3622,13 @@ function Modal({ title, onClose, children, footer, wide }: {
 /// ⌘N: a todo in one go. 「作って任せる」 (⌘Enter) makes it and starts its
 /// session as last time (behind: nothing comes forward); 「置いておく」 (Enter)
 /// only makes it, and the dialog stays for the next.
-function AddTodoDialog({ local, groups, databases, initialRepo, initialDatabase, initialMemo, run, onClose, onOpenTodo, onImport }: {
+function AddTodoDialog({ local, groups, databases, initialRepo, initialDatabase, run, onClose, onOpenTodo, onImport }: {
   local: LocalRepo[];
   groups: string[];
   databases: Database[];
   initialRepo: string | null;
   /// The database the new todo goes in (the one shown).
   initialDatabase: number | null;
-  /// What the memo starts with (a Slack message's 「Todo にする」).
-  initialMemo?: string;
   run: (f: () => Promise<unknown>) => void;
   onClose: () => void;
   onOpenTodo: (id: number) => void;
@@ -4910,7 +3638,7 @@ function AddTodoDialog({ local, groups, databases, initialRepo, initialDatabase,
   const startTodo = useContext(StartTodoContext);
   const { prefs, setLaunch } = useLaunchPrefs();
   const [title, setTitle] = useState("");
-  const [memo, setMemo] = useState(initialMemo ?? "");
+  const [memo, setMemo] = useState("");
   const [repo, setRepo] = useState(initialRepo && initialRepo !== NO_REPO_LANE ? initialRepo : "");
   const [issueUrl, setIssueUrl] = useState("");
   const [database, setDatabase] = useState(initialDatabase);
@@ -5712,15 +4440,11 @@ const SPACE_ACTIONS: [Action, Space][] = SPACES.map((s) => [s.action, s.key]);
 
 const WAITING_TITLE = "あなた待ち：あなたが動かないと進まないもの（返事待ち・CI 失敗・修正依頼・未着手のレビュー依頼）";
 
-const SLACK_UNREAD_TITLE = "Slack の未読スレッド（メンションか新しい返信があるもの）";
-
-/// The rail down the window's left: the spaces, each an icon over its name, in
-/// their groups (あなた待ち's count on 作業's, the unread on Slack's), then the
+/// their groups (あなた待ち's count on 作業's), then the
 /// usage, ⌘K and the settings at its foot.
-export function SpaceRail({ space, waiting, slackUnread, limits, jev, jevLeft, onSpace, onUsage, onSearch, onSettings }: {
+export function SpaceRail({ space, waiting, limits, jev, jevLeft, onSpace, onUsage, onSearch, onSettings }: {
   space: Space;
   waiting: number;
-  slackUnread: number;
   limits: Limit[] | null;
   jev: JevSpend | undefined;
   jevLeft: number | null;
@@ -5731,7 +4455,6 @@ export function SpaceRail({ space, waiting, slackUnread, limits, jev, jevLeft, o
 }) {
   const counts: Partial<Record<Space, { n: number; title: string; className: string }>> = {
     work: { n: waiting, title: WAITING_TITLE, className: "rail-count" },
-    slack: { n: slackUnread, title: SLACK_UNREAD_TITLE, className: "rail-count accent" },
   };
   return (
     <nav className="space-rail" aria-label="場">
@@ -6861,7 +5584,7 @@ export default function App() {
   const [board, setBoard] = useState<Board | null>(null);
   const [selection, setSelection] = useState<Selection>(null);
   // The space shown (⌘1–⌘6), kept across restarts.
-  const [space, setSpaceState] = useState<Space>(() => load(SPACE_KEY, SPACE_KEYS.filter((k) => k !== "browser" && k !== "slack"), "manage"));
+  const [space, setSpaceState] = useState<Space>(() => load(SPACE_KEY, SPACE_KEYS.filter((k) => k !== "browser"), "manage"));
   const spaceRef = useRef(space);
   spaceRef.current = space;
   const setSpace = (s: Space) => {
@@ -6913,7 +5636,7 @@ export default function App() {
   /// (`keys` false leaves it), its text box with `text` typed in; `behind`
   /// makes the tab without moving to it.
   /// With ctrl held (see outside.ts): a page in the default browser, a file
-  /// with its app. A Slack permalink always (open_link opens it in Slack).
+  /// with its app.
   const openOutside = (url: string) => {
     const path = pathOfFileUrl(url);
     (path ? api.openPath(path) : api.openLink(url)).catch(report);
@@ -6921,7 +5644,7 @@ export default function App() {
   /// Opens a page (a PR, an issue, an artifact) as a tab in the browser's own
   /// window, which comes forward with it (the tab opened for it, if any).
   const openInBrowser = (url: string) => {
-    if (opensOutside() || SLACK_PERMALINK.test(url)) return openOutside(url);
+    if (opensOutside()) return openOutside(url);
     api.browserWindowOpen(url).catch(report);
   };
   /// A link a page here (作業's, 学習's) opens in a new window: a tab in the browser's window.
@@ -7333,10 +6056,9 @@ export default function App() {
   };
   // A terminal's links open beside it on 作業's right (⌘-click, Enter in
   // ⌘⇧L's list), or in the browser space (⌘⇧-click, ⌘Enter; a terminal
-  // outside 作業 too); with ctrl, in the default browser. A Slack permalink
-  // opens in the Slack app.
+  // outside 作業 too); with ctrl, in the default browser.
   const openTerminalLink = (url: string, browser: boolean) =>
-    SLACK_PERMALINK.test(url) ? void api.openLink(url).catch(report) : browser || space !== "work" || opensOutside() ? openInBrowser(url) : openBeside(url);
+    browser || space !== "work" || opensOutside() ? openInBrowser(url) : openBeside(url);
   const openTerminalLinkRef = useRef(openTerminalLink);
   openTerminalLinkRef.current = openTerminalLink;
   useEffect(() => {
@@ -7784,10 +6506,6 @@ export default function App() {
         openSessionsRef.current();
       }),
       listen<{ id: number }>(OPEN_TODO_EVENT, ({ payload }) => goTodoRef.current(payload.id)),
-      listen<{ channel: string; ts: string }>(OPEN_SLACK_EVENT, ({ payload }) => {
-        setSlackPick(mentionKey(payload));
-        goSpaceRef.current("slack");
-      }),
       listen<{ tab: string; text: string | null }>(FOCUS_PANE_EVENT, ({ payload }) => focusSideRef.current(true, onSplitRightRef.current(payload.tab) ? "right" : "left", payload.text ?? undefined)),
       // Back from a page: nothing on this side keeps the typing, so j k work.
       listen<{ tab: string }>(FOCUS_APP_EVENT, ({ payload }) => (splitRef.current ? focusSideRef.current(false, onSplitRightRef.current(payload.tab) ? "right" : "left") : (document.activeElement as HTMLElement | null)?.blur())),
@@ -7801,13 +6519,6 @@ export default function App() {
   const [dragging, setDragging] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogKind>(null);
-  // The new todo dialog's memo from a Slack message, until the dialog closes.
-  const [addMemo, setAddMemo] = useState<string | undefined>();
-  useEffect(() => {
-    if (dialog !== "add") setAddMemo(undefined);
-  }, [dialog]);
-  // The Slack message a notification's click shows.
-  const [slackPick, setSlackPick] = useState<string | null>(null);
   // ⌘K opens on its own list again.
   useEffect(() => {
     if (dialog !== "palette") setPaletteStart(null);
@@ -8353,8 +7064,6 @@ export default function App() {
   const draggedTodo = dragging !== null ? allTodos.find((t) => t.id === dragging) : undefined;
   // Review requests no review session has taken yet.
   const reviewCount = waiting.filter((w) => w.reasons.includes("review")).length;
-  // One per thread, as the Slack page's rows.
-  const slackUnread = board?.slack.connected ? slackItems(board.slack.messages, board.slack.threads).filter((i) => !i.read).length : 0;
 
   // 管理's sidebar lists the objects only, each with what of it waits on the
   // user (or how many there are); how a list shows is chosen on its page.
@@ -8628,7 +7337,6 @@ export default function App() {
         <SpaceRail
           space={space}
           waiting={waiting.length}
-          slackUnread={slackUnread}
           limits={limits}
           jev={board?.jev_spend}
           jevLeft={jevLeft}
@@ -9088,22 +7796,6 @@ export default function App() {
             </div>
           )}
 
-          {space === "slack" && board && (
-            <main className="main">
-              <SlackPage
-                slack={board.slack}
-                pick={slackPick}
-                onPicked={() => setSlackPick(null)}
-                run={run}
-                report={report}
-                onSettings={() => setDialog("settings")}
-                onTodo={(memo) => {
-                  setDialog("add");
-                  setAddMemo(memo);
-                }}
-              />
-            </main>
-          )}
           {space === "artifacts" && board && (
             <main className="main">
               <ArtifactsPage artifacts={board.artifacts} todos={allTodos} madeIn={madeIn} report={report} run={run} onOpenTodo={goTodo} />
@@ -9118,11 +7810,9 @@ export default function App() {
             databases={databases}
             initialRepo={todoFilter.places.length === 1 ? todoFilter.places[0] : null}
             initialDatabase={openDb?.id ?? null}
-            initialMemo={addMemo}
             run={run}
             onClose={() => {
               setDialog(null);
-              setAddMemo(undefined);
             }}
             onOpenTodo={(id) => {
               setDialog(null);

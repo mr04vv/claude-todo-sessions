@@ -1,4 +1,4 @@
-// Secrets in the Keychain for Shosai alone: the Slack tokens and the logins
+// Secrets in the Keychain for Shosai alone: the logins
 // kept for the in-app browser (one per site, the host its account). They go
 // in and come out through the Security framework, so each item trusts only
 // this app (signed the same way at every build, scripts/bundle-cef.sh) and

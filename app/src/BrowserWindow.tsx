@@ -312,7 +312,6 @@ export default function BrowserWindow() {
       <SpaceRail
         space="browser"
         waiting={0}
-        slackUnread={0}
         limits={null}
         jev={undefined}
         jevLeft={null}

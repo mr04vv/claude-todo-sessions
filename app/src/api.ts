@@ -211,146 +211,8 @@ export interface Artifact {
   created_at: number;
 }
 
-/** A Slack message for the user (#27): a mention of them, or of a user group they are in, in a channel. */
-export interface SlackMessage {
-  channel: string;
-  ts: string;
-  /** The thread it is in; null for a message in the channel itself. */
-  thread_ts: string | null;
-  channel_name: string;
-  user_name: string;
-  text: string;
-  permalink: string;
-  /** The user group's handle when it mentions a group, not the user. */
-  via: string | null;
-  /** The sender's picture. */
-  user_image: string | null;
-  /** Read in the app (Slack's own marks are left as they are). */
-  read: boolean;
-}
-
-/** A Slack thread the user is in, with replies since they last saw it (#28). */
-export interface SlackThread {
-  channel: string;
-  thread_ts: string;
-  channel_name: string;
-  permalink: string;
-  latest_ts: string | null;
-  latest_user_name: string | null;
-  latest_text: string | null;
-  latest_image: string | null;
-  new_replies: number;
-}
-
-/** A channel the user is in, to post in. */
-export interface SlackChannel {
-  id: string;
-  name: string;
-  private: boolean;
-}
-
-/** Someone or a user group to mention in a reply: how it is written (`<@U1>`), its name, what else finds it. */
-export interface SlackMentionable {
-  token: string;
-  name: string;
-  also: string[];
-  image: string | null;
-}
-
-/** A Slack message bookmarked (a thread's head stands for the thread), as it was then. */
-export interface SlackBookmark {
-  channel: string;
-  ts: string;
-  thread_ts: string | null;
-  channel_name: string;
-  user_name: string;
-  user_image: string | null;
-  /** As plain text. */
-  text: string;
-  permalink: string;
-}
-
-/** A Slack channel muted in Shosai (Slack's own mute cannot be read with a user token). */
-export interface MutedChannel {
-  channel: string;
-  name: string;
-}
-
-export interface SlackView {
-  connected: boolean;
-  /** Socket Mode brings the messages as they are posted (and a search every minute, either way). */
-  live: boolean;
-  /** When Socket Mode last brought an event (unix seconds), since launch. */
-  last_event_at: number | null;
-  /** Socket Mode is connected but nothing came for a long while: Slack may have turned the app's events off. */
-  events_quiet: boolean;
-  /** The user's Slack id, once known (their mentions are marked). */
-  user_id: string | null;
-  /** Why the last check failed. */
-  error: string | null;
-  /** Newest first. */
-  messages: SlackMessage[];
-  /** The threads the user is in with new replies, the latest first. */
-  threads: SlackThread[];
-  /** The last bookmarked first. */
-  bookmarks: SlackBookmark[];
-}
-
-/** Who the kept Slack token is. */
-export interface SlackAccount {
-  team_url: string;
-  user_id: string;
-  /** The app's token is kept (Socket Mode). */
-  realtime: boolean;
-  /** A configuration token is kept: the app's events are out while the Mac sleeps. */
-  config: boolean;
-}
-
-/** A message of a Slack thread, its head first. */
-export interface SlackThreadMessage {
-  user_name: string;
-  user_image: string | null;
-  /** Slack's markup (slackText.ts formats it), the user mentions named. */
-  text: string;
-  ts: string;
-  mine: boolean;
-  /// Its link, for a todo made from it.
-  permalink: string;
-  /** Each emoji with how many gave it, whether the user did, and the first who did. */
-  reactions: { name: string; count: number; mine: boolean; who: string[] }[];
-  /** The links Slack unfurled under it (a page's preview, a Slack message's), or a bot's attachments. */
-  attachments: SlackAttachment[];
-  files: SlackFile[];
-}
-
-/** A file shared in a Slack message: a picture (`image`, on files.slack.com, read through `slackFile`), or another file by its name. */
-export interface SlackFile {
-  name: string;
-  image: string | null;
-  permalink: string | null;
-}
-
-/** A file to send in a Slack message, its bytes in base64. */
-export interface SlackUpload {
-  name: string;
-  data: string;
-}
-
-/** What Slack shows under a message; `text` is Slack's markup, `source` who posted or the site. */
-export interface SlackAttachment {
-  source: string | null;
-  icon: string | null;
-  title: string | null;
-  link: string | null;
-  text: string | null;
-  image: string | null;
-  thumb: string | null;
-  footer: string | null;
-}
-
 export interface Board {
   todos: Todo[];
-  slack: SlackView;
   /** Newest first. */
   readings: Reading[];
   reading_sort: ReadingSort;
@@ -587,34 +449,6 @@ export const api = {
   claudeModels: () => invoke<{ id: string; label: string }[]>("claude_models"),
   syncNow: (todoId?: number) => invoke<void>("sync_now", { todoId: todoId ?? null }),
   openLink: (url: string) => invoke<void>("open_link", { url }),
-  slackConnect: (token: string) => invoke<SlackAccount>("slack_connect", { token }),
-  slackAccount: () => invoke<SlackAccount | null>("slack_account"),
-  slackDisconnect: () => invoke<void>("slack_disconnect"),
-  slackSetAppToken: (token: string) => invoke<void>("slack_set_app_token", { token }),
-  slackForgetAppToken: () => invoke<void>("slack_forget_app_token"),
-  slackSetConfigToken: (token: string) => invoke<void>("slack_set_config_token", { token }),
-  slackForgetConfigToken: () => invoke<void>("slack_forget_config_token"),
-  slackRead: (channel: string, ts: string) => invoke<void>("slack_read", { channel, ts }),
-  slackThread: (channel: string, threadTs: string) => invoke<{ messages: SlackThreadMessage[]; muted: boolean }>("slack_thread", { channel, threadTs }),
-  slackThreadSeen: (channel: string, threadTs: string) => invoke<void>("slack_thread_seen", { channel, threadTs }),
-  slackMuteThread: (channel: string, threadTs: string, muted: boolean) => invoke<void>("slack_mute_thread", { channel, threadTs, muted }),
-  slackBookmark: (bookmark: SlackBookmark) => invoke<void>("slack_bookmark", { bookmark }),
-  slackUnbookmark: (channel: string, ts: string) => invoke<void>("slack_unbookmark", { channel, ts }),
-  slackMuteChannel: (channel: string, muted: boolean) => invoke<void>("slack_mute_channel", { channel, muted }),
-  slackMutedChannels: () => invoke<MutedChannel[]>("slack_muted_channels"),
-  slackDirectory: () => invoke<SlackMentionable[]>("slack_directory"),
-  slackEmoji: () => invoke<Record<string, string>>("slack_emoji"),
-  slackChannels: () => invoke<SlackChannel[]>("slack_channels"),
-  /// The message's ts; null when its files went but Slack has not said where yet.
-  slackPost: (channel: string, text: string, files: SlackUpload[]) => invoke<string | null>("slack_post", { channel, text, files }),
-  slackForget: (channel: string, ts: string) => invoke<void>("slack_forget", { channel, ts }),
-  slackForgetRead: () => invoke<void>("slack_forget_read"),
-  slackForgetThread: (channel: string, threadTs: string) => invoke<void>("slack_forget_thread", { channel, threadTs }),
-  slackReply: (channel: string, threadTs: string, text: string, files: SlackUpload[]) => invoke<void>("slack_reply", { channel, threadTs, text, files }),
-  /// A file of a message (a picture), read with the token.
-  slackFile: (url: string) => invoke<ArrayBuffer>("slack_file", { url }),
-  /// Gives the user's reaction to a message (`on`), or takes it off.
-  slackReact: (channel: string, ts: string, name: string, on: boolean) => invoke<void>("slack_react", { channel, ts, name, on }),
   herdrSessions: () => invoke<HerdrSessions>("herdr_sessions"),
   setHerdrSession: (name: string | null) => invoke<void>("set_herdr_session", { name }),
   openSession: (sessionId: string, target?: "desktop" | "herdr") => invoke<void>("open_session", { sessionId, target }),
@@ -741,10 +575,6 @@ export const OPEN_SESSIONS_EVENT = "open-sessions";
 export const REVIEW_SUBMITTED_EVENT = "review-submitted";
 /// `{id}`: a todo to open (a handover's notification).
 export const OPEN_TODO_EVENT = "open-todo";
-/// `{channel, ts}`: a Slack message to show (a mention's notification).
-export const OPEN_SLACK_EVENT = "open-slack";
-/// `{channel, thread_ts}`: a message was posted where the user is (Socket Mode); an open thread reads itself again.
-export const SLACK_POSTED_EVENT = "slack-posted";
 /// `{tab, on}`: a tab's page was translated where it is, or put back.
 export const BROWSER_TRANSLATED_EVENT = "browser-translated";
 /** `{tab}` when a cloud session's page asks to archive it (⌘⇧A). */

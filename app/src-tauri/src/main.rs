@@ -5,9 +5,7 @@ mod banner;
 mod cef_browser;
 mod digest;
 mod logins;
-mod power;
 mod readings;
-mod slack;
 mod terminal;
 mod translate;
 mod x_video;
@@ -168,8 +166,6 @@ struct SessionView {
 #[derive(Serialize)]
 struct Board {
     todos: Vec<TodoView>,
-    /// The Slack messages for the user (#27), and whether Slack is connected.
-    slack: slack::SlackView,
     /// What there is to read (学習), the newest first.
     readings: Vec<cts_core::Reading>,
     /// How sorting the readings into tags stands, and the tags.
@@ -251,8 +247,8 @@ struct TodoUpdate {
 }
 
 #[tauri::command(async)]
-fn board(state: State<AppState>, slack_state: State<slack::Slack>, sorting: State<readings::Sorting>, digesting: State<digest::Digesting>) -> Result<Board, String> {
-    let (todos, readings, inbox, artifacts, slack, jev_spend, databases, digests) = {
+fn board(state: State<AppState>, sorting: State<readings::Sorting>, digesting: State<digest::Digesting>) -> Result<Board, String> {
+    let (todos, readings, inbox, artifacts, jev_spend, databases, digests) = {
         let db = state.db.lock().map_err(err)?;
         let mut sessions = db.sessions_by_todo().map_err(err)?;
         let (desktop, routines) = (state.desktop.lock().map_err(err)?.clone(), state.routines.lock().map_err(err)?.clone());
@@ -285,7 +281,7 @@ fn board(state: State<AppState>, slack_state: State<slack::Slack>, sorting: Stat
                 keep
             })
             .collect();
-        (todos, db.list_readings().map_err(err)?, inbox, db.artifacts().map_err(err)?, slack::view(&slack_state, &db)?, readings::spend_view(db.jev_spend().map_err(err)?, db.jev_credit().map_err(err)?), db.databases().map_err(err)?, digest::view(&digesting, &db)?)
+        (todos, db.list_readings().map_err(err)?, inbox, db.artifacts().map_err(err)?, readings::spend_view(db.jev_spend().map_err(err)?, db.jev_credit().map_err(err)?), db.databases().map_err(err)?, digest::view(&digesting, &db)?)
     };
     // Repo lookup may run git, so the DB lock is released first.
     let todos = todos
@@ -304,7 +300,7 @@ fn board(state: State<AppState>, slack_state: State<slack::Slack>, sorting: Stat
         .map(|session| SessionView { repos: repos_of_session(&state, &session), session })
         .collect();
     let sync_status = state.sync_status.lock().map_err(err)?.clone();
-    Ok(Board { todos, slack, readings, reading_sort: readings::view(&sorting)?, jev_spend, databases, digests, inbox, artifacts, sync_status })
+    Ok(Board { todos, readings, reading_sort: readings::view(&sorting)?, jev_spend, databases, digests, inbox, artifacts, sync_status })
 }
 
 #[tauri::command(async)]
@@ -869,26 +865,13 @@ fn take_opened(state: State<AppState>) -> Result<Vec<String>, String> {
     Ok(std::mem::take(&mut *state.opened.lock().map_err(err)?))
 }
 
-/// Opens a page in the default browser; a Slack permalink in the Slack app.
+/// Opens a page in the default browser.
 #[tauri::command(async)]
-fn open_link(slack: State<slack::Slack>, url: String) -> Result<(), String> {
+fn open_link(url: String) -> Result<(), String> {
     if !is_web_url(&url) {
         return Err(format!("開けない URL です: {url}"));
     }
-    open_url(&slack::app_link(&slack, &url).unwrap_or(url))
-}
-
-/// Opens a Slack permalink a page links to in the Slack app, not in the
-/// pane; false for any other address. Called on the main thread, so the
-/// opening is not waited for.
-fn open_in_slack(app: &AppHandle, url: &str) -> bool {
-    let Some(link) = slack::app_link(&app.state::<slack::Slack>(), url) else { return false };
-    std::thread::spawn(move || {
-        if let Err(e) = open_url(&link) {
-            eprintln!("{e}");
-        }
-    });
-    true
+    open_url(&url)
 }
 
 #[tauri::command(async)]
@@ -2470,7 +2453,7 @@ fn tab_address_changed(app: &AppHandle, tab: &str, url: String) {
 /// a popup (sign-in pages rely on those); a plain "open in new window" link
 /// becomes a tab instead, next to `tab`, `behind` it for a ⌘-click.
 fn tab_new_window(app: &AppHandle, tab: &str, url: String, sized: bool, behind: bool) -> bool {
-    if !sized && !open_in_slack(app, &url) {
+    if !sized {
         let (win, id) = cef_browser::split(tab);
         let _ = app.emit_to(win, BROWSER_NEW_TAB_EVENT, NewTab { url, tab: id.to_string(), behind });
     }
@@ -3628,7 +3611,6 @@ fn main() {
     let db = open_db().expect("open database");
     let (github_tx, github_rx) = std::sync::mpsc::channel();
     let (cloud_tx, cloud_rx) = std::sync::mpsc::channel();
-    let (slack_tx, slack_rx) = std::sync::mpsc::channel();
     // The in-app browser (Chromium) starts before Tauri makes the NSApplication.
     if !cef_browser::init() {
         eprintln!("cef: not started (the browser pane needs the .app made by scripts/bundle-cef.sh)");
@@ -3636,7 +3618,6 @@ fn main() {
     tauri::Builder::default()
         .manage(terminal::Terminals::default())
         .manage(translate::Kept::load())
-        .manage(slack::Slack::new(slack_tx))
         .manage(readings::Sorting::load())
         .manage(readings::PostVerdicts::default())
         .manage(digest::Digesting::default())
@@ -3667,8 +3648,6 @@ fn main() {
         .setup(|app| {
             cef_browser::start_pump(app.handle());
             banner::init();
-            let (asleep, awake) = (app.handle().clone(), app.handle().clone());
-            power::watch(move || slack::before_sleep(&asleep), move || slack::after_wake(&awake));
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 sync_loop(cloud_rx, |msg| {
@@ -3683,16 +3662,10 @@ fn main() {
             std::thread::spawn(move || issue_sync_loop(handle, github_rx));
             // The secrets kept through /usr/bin/security move to items for Shosai alone (logins.rs).
             std::thread::spawn(|| {
-                for failed in logins::migrate_logins().into_iter().chain(slack::migrate()) {
+                for failed in logins::migrate_logins() {
                     eprintln!("keychain: {failed}");
                 }
             });
-            let handle = app.handle().clone();
-            std::thread::spawn(move || slack::run(handle, slack_rx));
-            let handle = app.handle().clone();
-            std::thread::spawn(move || slack::socket_run(handle));
-            let handle = app.handle().clone();
-            std::thread::spawn(move || slack::warm(handle));
             // What was kept while the app was closed (or before a key) is sorted now.
             let handle = app.handle().clone();
             std::thread::spawn(move || readings::sort_all(&handle));
@@ -3725,31 +3698,6 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             board,
-            slack::slack_connect,
-            slack::slack_account,
-            slack::slack_disconnect,
-            slack::slack_set_app_token,
-            slack::slack_forget_app_token,
-            slack::slack_set_config_token,
-            slack::slack_forget_config_token,
-            slack::slack_read,
-            slack::slack_thread,
-            slack::slack_reply,
-            slack::slack_react,
-            slack::slack_file,
-            slack::slack_directory,
-            slack::slack_emoji,
-            slack::slack_channels,
-            slack::slack_post,
-            slack::slack_forget,
-            slack::slack_forget_read,
-            slack::slack_forget_thread,
-            slack::slack_thread_seen,
-            slack::slack_mute_thread,
-            slack::slack_mute_channel,
-            slack::slack_muted_channels,
-            slack::slack_bookmark,
-            slack::slack_unbookmark,
             create_todo,
             update_todo,
             delete_todo,

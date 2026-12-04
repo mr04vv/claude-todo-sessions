@@ -10,7 +10,6 @@ pub mod launch;
 pub mod models;
 pub mod ogp;
 pub mod pick;
-pub mod slack;
 pub mod tags;
 pub mod transcript;
 pub mod translate;
@@ -512,86 +511,6 @@ pub struct NewArtifact {
     pub todo_id: Option<i64>,
 }
 
-/// A Slack message for the user (#27): a mention of them, or of a user
-/// group they are in, in a channel. Read or not is the app's own.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SlackMessage {
-    pub channel: String,
-    pub ts: String,
-    /// The thread it is in; None for a message in the channel itself.
-    pub thread_ts: Option<String>,
-    pub channel_name: String,
-    pub user_name: String,
-    /// As plain text (slack::plain).
-    pub text: String,
-    pub permalink: String,
-    /// The user group's handle when it mentions a group, not the user.
-    pub via: Option<String>,
-    /// The sender's picture.
-    pub user_image: Option<String>,
-    pub read: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct NewSlackMessage {
-    pub channel: String,
-    pub ts: String,
-    pub thread_ts: Option<String>,
-    pub channel_name: String,
-    pub user_name: String,
-    pub text: String,
-    pub permalink: String,
-    pub via: Option<String>,
-    pub user_image: Option<String>,
-}
-
-/// A Slack message the user bookmarked (the head of a thread stands for
-/// the thread), as it was when bookmarked; kept until taken off.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SlackBookmark {
-    pub channel: String,
-    pub ts: String,
-    pub thread_ts: Option<String>,
-    pub channel_name: String,
-    pub user_name: String,
-    pub user_image: Option<String>,
-    /// As plain text.
-    pub text: String,
-    pub permalink: String,
-}
-
-/// A Slack channel muted in the app (Slack keeps its own mute where a user
-/// token cannot read it): its mentions and replies are not kept or shown.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct MutedChannel {
-    pub channel: String,
-    pub name: String,
-}
-
-/// A Slack thread the user is in (#28): one they wrote in, or were
-/// mentioned in, and its replies since they last saw it (none while muted, #29).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SlackThread {
-    pub channel: String,
-    pub thread_ts: String,
-    pub channel_name: String,
-    pub permalink: String,
-    pub latest_ts: Option<String>,
-    pub latest_user_name: Option<String>,
-    pub latest_text: Option<String>,
-    pub latest_image: Option<String>,
-    pub new_replies: i64,
-}
-
-/// A reply in a followed thread, as it came.
-#[derive(Debug, Clone)]
-pub struct SlackReply {
-    pub ts: String,
-    pub user_name: String,
-    pub text: String,
-    pub user_image: Option<String>,
-}
-
 /// Something that happened under a todo: what its orchestrator did, or what
 /// it was told of its subtasks (its 経過).
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -754,49 +673,6 @@ CREATE TABLE IF NOT EXISTS todo_events (
     at INTEGER NOT NULL,
     text TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS slack_messages (
-    channel TEXT NOT NULL,
-    ts TEXT NOT NULL,
-    thread_ts TEXT,
-    channel_name TEXT NOT NULL,
-    user_name TEXT NOT NULL,
-    text TEXT NOT NULL,
-    permalink TEXT NOT NULL,
-    via TEXT,
-    user_image TEXT,
-    read INTEGER NOT NULL DEFAULT 0,
-    gone INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (channel, ts)
-);
-CREATE TABLE IF NOT EXISTS slack_threads (
-    channel TEXT NOT NULL,
-    thread_ts TEXT NOT NULL,
-    channel_name TEXT NOT NULL,
-    permalink TEXT NOT NULL,
-    latest_ts TEXT,
-    latest_user_name TEXT,
-    latest_text TEXT,
-    latest_image TEXT,
-    new_replies INTEGER NOT NULL DEFAULT 0,
-    muted INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (channel, thread_ts)
-);
-CREATE TABLE IF NOT EXISTS slack_bookmarks (
-    channel TEXT NOT NULL,
-    ts TEXT NOT NULL,
-    thread_ts TEXT,
-    channel_name TEXT NOT NULL,
-    user_name TEXT NOT NULL,
-    user_image TEXT,
-    text TEXT NOT NULL,
-    permalink TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (channel, ts)
-);
-CREATE TABLE IF NOT EXISTS slack_muted_channels (
-    channel TEXT PRIMARY KEY,
-    name TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS readings (
     id INTEGER PRIMARY KEY,
     kind TEXT NOT NULL DEFAULT 'article',
@@ -871,8 +747,6 @@ const READING_COLS: &str = "id, kind, url, title, text, image, tags, created_at,
 const TAGS_SEPARATOR: char = '\n';
 
 const TODO_COLS: &str = "id, title, status, issue_url, cwd, memo, updated_at, repos, prompt, issue_state, pr_url, pr_state, CAST(parent_id AS INTEGER), ci_state, ci_failed, plan, COALESCE(CAST(fix_count AS INTEGER), 0), escalation";
-/// A Slack row (a message, a thread) not in a channel muted in the app.
-const UNMUTED: &str = "channel NOT IN (SELECT channel FROM slack_muted_channels)";
 const SESSION_COLS: &str = "session_id, todo_id, cwd, state, state_at, title, repos, branch, COALESCE(started_at, state_at),
     (state = 'idle' AND state_at > COALESCE((SELECT seen_at FROM session_seen WHERE session_seen.session_id = sessions.session_id), 0)),
     COALESCE(agent, 'claude'),
@@ -1042,7 +916,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             [now()],
         )?;
     }
-    for (table, column) in [("sessions", "title"), ("sessions", "repos"), ("sessions", "branch"), ("sessions", "started_at"), ("todos", "repos"), ("todos", "prompt"), ("todos", "issue_state"), ("todos", "pr_url"), ("todos", "pr_state"), ("todos", "queue_runner"), ("todos", "queue_pos"), ("todos", "queue_error"), ("todos", "kind"), ("todos", "parent_id"), ("notifications", "url"), ("notifications", "input_id"), ("sessions", "agent"), ("sessions", "question"), ("review_sessions", "auto"), ("todos", "ci_state"), ("todos", "ci_failed"), ("todos", "plan"), ("todos", "fix_count"), ("todos", "escalation"), ("slack_messages", "user_image"), ("slack_messages", "gone"), ("artifacts", "gone"), ("notifications", "gone"), ("readings", "kept"), ("readings", "links"), ("digests", "session_id")] {
+    for (table, column) in [("sessions", "title"), ("sessions", "repos"), ("sessions", "branch"), ("sessions", "started_at"), ("todos", "repos"), ("todos", "prompt"), ("todos", "issue_state"), ("todos", "pr_url"), ("todos", "pr_state"), ("todos", "queue_runner"), ("todos", "queue_pos"), ("todos", "queue_error"), ("todos", "kind"), ("todos", "parent_id"), ("notifications", "url"), ("notifications", "input_id"), ("sessions", "agent"), ("sessions", "question"), ("review_sessions", "auto"), ("todos", "ci_state"), ("todos", "ci_failed"), ("todos", "plan"), ("todos", "fix_count"), ("todos", "escalation"), ("artifacts", "gone"), ("notifications", "gone"), ("readings", "kept"), ("readings", "links"), ("digests", "session_id")] {
         let exists: bool = conn.query_row(
             &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{column}'"),
             [],
@@ -2213,230 +2087,6 @@ impl Db {
         }
         self.link_session(id, todo_id)?;
         Ok(Some(todo_id))
-    }
-
-    /// Keeps the Slack messages not kept yet (`read` for the first check's,
-    /// which only records what is there); returns those it kept. One kept
-    /// before without its sender's picture gets it.
-    pub fn add_slack_messages(&self, messages: &[NewSlackMessage], read: bool) -> Result<Vec<SlackMessage>> {
-        let mut kept = Vec::new();
-        for m in messages {
-            let n = self.conn.execute(
-                "INSERT OR IGNORE INTO slack_messages (channel, ts, thread_ts, channel_name, user_name, text, permalink, via, user_image, read) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![m.channel, m.ts, m.thread_ts, m.channel_name, m.user_name, m.text, m.permalink, m.via, m.user_image, read],
-            )?;
-            if n == 0 {
-                self.conn.execute(
-                    "UPDATE slack_messages SET user_image = ?3 WHERE channel = ?1 AND ts = ?2 AND user_image IS NULL",
-                    params![m.channel, m.ts, m.user_image],
-                )?;
-            } else {
-                kept.push(SlackMessage {
-                    channel: m.channel.clone(),
-                    ts: m.ts.clone(),
-                    thread_ts: m.thread_ts.clone(),
-                    channel_name: m.channel_name.clone(),
-                    user_name: m.user_name.clone(),
-                    text: m.text.clone(),
-                    permalink: m.permalink.clone(),
-                    via: m.via.clone(),
-                    user_image: m.user_image.clone(),
-                    read,
-                });
-            }
-        }
-        Ok(kept)
-    }
-
-    /// Whether any Slack message was ever kept (the first check is quiet).
-    pub fn has_slack_messages(&self) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT EXISTS (SELECT 1 FROM slack_messages)", [], |r| r.get(0))?)
-    }
-
-    /// Every unread Slack message and the newest `limit` read ones, newest
-    /// first, but those of channels muted in the app.
-    pub fn slack_messages(&self, limit: i64) -> Result<Vec<SlackMessage>> {
-        const COLS: &str = "channel, ts, thread_ts, channel_name, user_name, text, permalink, via, read, user_image";
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT * FROM (SELECT {COLS} FROM slack_messages WHERE read = 0 AND gone = 0
-               UNION ALL SELECT * FROM (SELECT {COLS} FROM slack_messages WHERE read = 1 AND gone = 0 ORDER BY CAST(ts AS REAL) DESC LIMIT ?1))
-             WHERE {UNMUTED} ORDER BY CAST(ts AS REAL) DESC"
-        ))?;
-        let rows = stmt.query_map([limit], |r| {
-            Ok(SlackMessage {
-                channel: r.get(0)?,
-                ts: r.get(1)?,
-                thread_ts: r.get(2)?,
-                channel_name: r.get(3)?,
-                user_name: r.get(4)?,
-                text: r.get(5)?,
-                permalink: r.get(6)?,
-                via: r.get(7)?,
-                read: r.get(8)?,
-                user_image: r.get(9)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn mark_slack_read(&self, channel: &str, ts: &str) -> Result<()> {
-        self.conn.execute("UPDATE slack_messages SET read = 1 WHERE channel = ?1 AND ts = ?2", params![channel, ts])?;
-        Ok(())
-    }
-
-    /// Forgets what came from Slack, when the user lets it go.
-    pub fn clear_slack(&self) -> Result<()> {
-        self.conn.execute_batch("DELETE FROM slack_messages; DELETE FROM slack_threads;")?;
-        Ok(())
-    }
-
-    /// Lets a Slack message go: its words are wiped, and its key kept so a
-    /// search finding it again does not bring it back (prune_slack drops it).
-    pub fn forget_slack_message(&self, channel: &str, ts: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE slack_messages SET gone = 1, read = 1, text = '', user_name = '', channel_name = '', permalink = '', user_image = NULL, thread_ts = NULL
-             WHERE channel = ?1 AND ts = ?2",
-            params![channel, ts],
-        )?;
-        Ok(())
-    }
-
-    /// Lets every read Slack message go (forget_slack_message).
-    pub fn forget_read_slack_messages(&self) -> Result<()> {
-        self.conn.execute(
-            "UPDATE slack_messages SET gone = 1, text = '', user_name = '', channel_name = '', permalink = '', user_image = NULL, thread_ts = NULL WHERE read = 1",
-            [],
-        )?;
-        Ok(())
-    }
-
-    /// Drops what came from Slack before `before` (unix seconds): the read
-    /// (and let go) messages, and the followed threads quiet since then
-    /// with nothing new. The app ignores searches' messages that old.
-    pub fn prune_slack(&self, before: f64) -> Result<()> {
-        self.conn.execute("DELETE FROM slack_messages WHERE (read = 1 OR gone = 1) AND CAST(ts AS REAL) < ?1", [before])?;
-        self.conn.execute("DELETE FROM slack_threads WHERE new_replies = 0 AND CAST(COALESCE(latest_ts, thread_ts) AS REAL) < ?1", [before])?;
-        Ok(())
-    }
-
-    /// Stops following a thread (and forgets its new replies).
-    pub fn forget_slack_thread(&self, channel: &str, thread_ts: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM slack_threads WHERE channel = ?1 AND thread_ts = ?2", params![channel, thread_ts])?;
-        Ok(())
-    }
-
-    /// Follows a thread the user wrote in or was mentioned in (once).
-    pub fn follow_slack_thread(&self, channel: &str, thread_ts: &str, channel_name: &str, permalink: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO slack_threads (channel, thread_ts, channel_name, permalink) VALUES (?1, ?2, ?3, ?4)",
-            params![channel, thread_ts, channel_name, permalink],
-        )?;
-        Ok(())
-    }
-
-    /// Counts a reply in a followed thread not muted; false for any other.
-    pub fn slack_thread_replied(&self, channel: &str, thread_ts: &str, reply: &SlackReply) -> Result<bool> {
-        let n = self.conn.execute(
-            "UPDATE slack_threads SET latest_ts = ?3, latest_user_name = ?4, latest_text = ?5, latest_image = ?6, new_replies = new_replies + 1
-             WHERE channel = ?1 AND thread_ts = ?2 AND muted = 0",
-            params![channel, thread_ts, reply.ts, reply.user_name, reply.text, reply.user_image],
-        )?;
-        Ok(n > 0)
-    }
-
-    pub fn mark_slack_thread_seen(&self, channel: &str, thread_ts: &str) -> Result<()> {
-        self.conn.execute("UPDATE slack_threads SET new_replies = 0 WHERE channel = ?1 AND thread_ts = ?2", params![channel, thread_ts])?;
-        Ok(())
-    }
-
-    /// Stops (or starts again) counting a thread's replies; what was new goes.
-    pub fn mute_slack_thread(&self, channel: &str, thread_ts: &str, muted: bool) -> Result<()> {
-        self.conn.execute("UPDATE slack_threads SET muted = ?3, new_replies = 0 WHERE channel = ?1 AND thread_ts = ?2", params![channel, thread_ts, muted])?;
-        Ok(())
-    }
-
-    /// Bookmarks a Slack message (once: bookmarked again, it stays where it was).
-    pub fn bookmark_slack(&self, b: &SlackBookmark) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO slack_bookmarks (channel, ts, thread_ts, channel_name, user_name, user_image, text, permalink, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![b.channel, b.ts, b.thread_ts, b.channel_name, b.user_name, b.user_image, b.text, b.permalink, now()],
-        )?;
-        Ok(())
-    }
-
-    pub fn unbookmark_slack(&self, channel: &str, ts: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM slack_bookmarks WHERE channel = ?1 AND ts = ?2", params![channel, ts])?;
-        Ok(())
-    }
-
-    /// The bookmarked Slack messages, the last bookmarked first.
-    pub fn slack_bookmarks(&self) -> Result<Vec<SlackBookmark>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT channel, ts, thread_ts, channel_name, user_name, user_image, text, permalink FROM slack_bookmarks ORDER BY created_at DESC, rowid DESC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(SlackBookmark {
-                channel: r.get(0)?,
-                ts: r.get(1)?,
-                thread_ts: r.get(2)?,
-                channel_name: r.get(3)?,
-                user_name: r.get(4)?,
-                user_image: r.get(5)?,
-                text: r.get(6)?,
-                permalink: r.get(7)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Mutes a channel in the app (its mentions and replies leave the Slack
-    /// page and are not kept), or unmutes it (what was kept comes back).
-    pub fn mute_slack_channel(&self, channel: &str, name: &str, muted: bool) -> Result<()> {
-        if muted {
-            self.conn.execute("INSERT OR REPLACE INTO slack_muted_channels (channel, name) VALUES (?1, ?2)", params![channel, name])?;
-        } else {
-            self.conn.execute("DELETE FROM slack_muted_channels WHERE channel = ?1", [channel])?;
-        }
-        Ok(())
-    }
-
-    /// The channels muted in the app, by name.
-    pub fn slack_muted_channels(&self) -> Result<Vec<MutedChannel>> {
-        let mut stmt = self.conn.prepare("SELECT channel, name FROM slack_muted_channels ORDER BY name")?;
-        let rows = stmt.query_map([], |r| Ok(MutedChannel { channel: r.get(0)?, name: r.get(1)? }))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn is_slack_thread_muted(&self, channel: &str, thread_ts: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .query_row("SELECT muted FROM slack_threads WHERE channel = ?1 AND thread_ts = ?2", params![channel, thread_ts], |r| r.get(0))
-            .optional()?
-            .unwrap_or(false))
-    }
-
-    /// The followed threads with replies, new or seen (to be read again),
-    /// the latest first (but in channels muted in the app).
-    pub fn slack_threads(&self) -> Result<Vec<SlackThread>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT channel, thread_ts, channel_name, permalink, latest_ts, latest_user_name, latest_text, latest_image, new_replies
-             FROM slack_threads WHERE latest_ts IS NOT NULL AND muted = 0 AND {UNMUTED} ORDER BY CAST(latest_ts AS REAL) DESC"
-        ))?;
-        let rows = stmt.query_map([], |r| {
-            Ok(SlackThread {
-                channel: r.get(0)?,
-                thread_ts: r.get(1)?,
-                channel_name: r.get(2)?,
-                permalink: r.get(3)?,
-                latest_ts: r.get(4)?,
-                latest_user_name: r.get(5)?,
-                latest_text: r.get(6)?,
-                latest_image: r.get(7)?,
-                new_replies: r.get(8)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Marks the session running and links it when the prompt carries a
